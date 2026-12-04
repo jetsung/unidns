@@ -90,18 +90,20 @@ HTTP 状态与错误码：
 
 ### 2.4 批量记录操作 API（`POST /api/v1/records/batch`）
 
-域名列表页跨域名批量操作端点，单次请求对多个域名执行同一主机记录的增/删/改/查。
+域名列表页跨域名批量操作端点，单次请求对多个域名执行同一类增/删/改/替换/查。
 逐域名串行执行，复用单记录的校验与平台回写链路；单个域名失败不中断整批。
 
 请求体：
 
 ```json
 {
-  "op": "create",            // create（增，含冲突策略）| set（改，upsert）| delete（删）| query（查）
+  "op": "create",            // create（增，含冲突策略）| set（改，upsert）| replace（替换）| delete（删）| query（查）
   "domain_ids": [1, 2, 3],   // 必填，1–200 个域名 id
-  "host": "www",             // 必填，主机记录（完全匹配），根记录为 @
-  "rtype": "A",              // create/set/delete 必填；query 可省略（不限类型）
-  "value": "1.2.3.4",        // create/set/delete 必填
+  "host": "www",             // create/set/delete 必填；replace/query 可选，根记录为 @
+  "rtype": "A",              // create/set/delete/replace 必填；query 可选，省略或空串表示不限类型
+  "value": "1.2.3.4",        // create/set/delete 必填；query 可选（与 host 至少填一项，精确匹配）
+  "from_value": "a.com",     // 仅 replace 必填：旧记录值（精确匹配）
+  "to_value": "b.com",       // 仅 replace 必填：新记录值
   "ttl": 600,                // 可选，默认 600（create/set）
   "on_conflict": "skip"      // 仅 create：skip（默认，跳过已存在）| update（覆盖更新为本次提交值）
 }
@@ -112,15 +114,20 @@ HTTP 状态与错误码：
 - `create`（增）：域名下已存在同 host 同类型记录时按 `on_conflict` 处理——`skip` 跳过（保留原记录），
   `update` 更新第一条匹配记录；同 host 同类型存在多条时仅更新第一条，结果 `reason` 中标注。
 - `set`（改）：upsert——存在即更新、不存在即自动创建，无需冲突策略。
+- `replace`（替换）：按 `rtype` + `from_value` 精确匹配（可加 `host` 过滤），更新全部命中记录的值为
+  `to_value`；不改动主机记录、TTL、线路、权重、优先级与备注。旧值去除首尾空白后区分大小写完全匹配，
+  不支持模糊/前缀/包含匹配。无命中返回 `not_found`；单条记录回写失败时继续处理其余记录，按成功/失败
+  条数返回 `updated` / `partial` / `failed`。
 - `delete`（删）：精确匹配删除并回写平台；记录不存在时返回 `not_found`，不视为失败。
-- `query`（查）：主机记录完全匹配，读取本地记录视图，返回逐域名记录列表（含值、类型、TTL）。
+- `query`（查）：读取本地记录视图，主机记录完全匹配、记录值去除首尾空白后完全匹配；`host` 与 `value`
+  至少提供一项，可单独或组合使用；`rtype` 可选，提供时参与过滤。返回逐域名记录列表（含值、类型、TTL）。
 
 响应（逐域名结果 + 汇总）：
 
 ```json
 {
   "op": "create",
-  "summary": { "total": 3, "created": 1, "updated": 0, "deleted": 0, "skipped": 1, "not_found": 0, "failed": 1 },
+  "summary": { "total": 3, "created": 1, "updated": 0, "deleted": 0, "skipped": 1, "not_found": 0, "partial": 0, "failed": 1 },
   "results": [
     { "domain_id": 1, "domain": "example.com", "status": "created", "reason": null, "records": [] },
     { "domain_id": 2, "domain": "test.cn",     "status": "skipped", "reason": null,  "records": [] },
@@ -129,8 +136,22 @@ HTTP 状态与错误码：
 }
 ```
 
-- `status` 取值：`created` / `updated` / `deleted` / `skipped` / `not_found` / `failed`（查询为 `ok`，`records` 携带记录列表）。
-- 请求级校验失败（域名集合为空、超过 200 个、`host` 为空、类型不支持等）返回 400 且不执行任何域名操作。
+替换操作额外返回每个域名的命中/成功/失败条数与 `partial` 状态：
+
+```json
+{
+  "op": "replace",
+  "summary": { "total": 3, "created": 0, "updated": 1, "deleted": 0, "skipped": 0, "not_found": 1, "partial": 1, "failed": 0 },
+  "results": [
+    { "domain_id": 1, "domain": "example.com", "status": "updated",   "reason": "已替换 2 条记录", "records": [], "matched": 2, "replaced": 2, "failed_records": 0 },
+    { "domain_id": 2, "domain": "test.cn",     "status": "partial",   "reason": "成功替换 1 条，失败 1 条：平台超时", "records": [], "matched": 2, "replaced": 1, "failed_records": 1 },
+    { "domain_id": 3, "domain": "empty.cn",    "status": "not_found", "reason": null, "records": [], "matched": 0, "replaced": 0, "failed_records": 0 }
+  ]
+}
+```
+
+- `status` 取值：`created` / `updated` / `deleted` / `skipped` / `not_found` / `partial` / `failed`（查询为 `ok`，`records` 携带记录列表）。
+- 请求级校验失败（域名集合为空、超过 200 个、非查询且非替换操作 `host` 为空、替换缺少 `rtype`/`from_value`/`to_value`、查询时 `host` 与 `value` 均为空、类型不支持等）返回 400 且不执行任何域名操作。
 
 ## 3. 阿里云云解析 DNS
 

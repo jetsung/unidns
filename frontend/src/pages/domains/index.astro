@@ -112,6 +112,7 @@ import AppLayout from '../../components/AppLayout.astro';
           <span class="bulk-count">已选 <b>${state.selected.size}</b> 个域名</span>
           <button class="btn" data-bulk="create">批量新增</button>
           <button class="btn" data-bulk="set">批量修改</button>
+          <button class="btn" data-bulk="replace">批量替换</button>
           <button class="btn danger" data-bulk="delete">批量删除</button>
           <button class="btn" data-bulk="query">查询记录值</button>
           <button class="btn" id="bulk-clear">取消选择</button>
@@ -211,23 +212,36 @@ import AppLayout from '../../components/AppLayout.astro';
       bar.querySelector('.bulk-count').innerHTML = `已选 <b>${state.selected.size}</b> 个域名`;
     }
 
-    const BULK_OP_LABELS = { create: '批量新增', set: '批量修改', delete: '批量删除', query: '查询记录值' };
+    const BULK_OP_LABELS = { create: '批量新增', set: '批量修改', replace: '批量替换', delete: '批量删除', query: '查询记录值' };
 
-    // 批量操作弹窗：create 含冲突策略；delete 走二次确认；query 不需要记录值
+    // 批量操作弹窗：create 含冲突策略；delete 走二次确认；replace 按旧值精确替换；query 支持主机记录/记录值任一条件
     function openBulkModal(op) {
       if (state.selected.size === 0) return toast('请先勾选域名', 'err');
-      const needValue = op !== 'query';
+      const isQuery = op === 'query';
+      const isReplace = op === 'replace';
       const needPolicy = op === 'create';
+      const rtypeOptions = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'CAA']
+        .map((t) => `<option value="${t}">${t}</option>`)
+        .join('');
+      const valueLabel = isQuery
+        ? '记录值（可选，与主机记录至少填一项）'
+        : op === 'delete'
+          ? '记录值（校验用）'
+          : '记录值';
       const body = `
         <div class="bulk-form">
-          <label>主机记录（host，根记录为 @）<input id="bulk-host" class="input" placeholder="如 www 或 @" /></label>
+          <label>主机记录（host，${isQuery || isReplace ? '可选' : '根记录为 @'}）<input id="bulk-host" class="input" placeholder="${isQuery ? '如 www 或 @，可留空' : isReplace ? '如 @，留空表示不限主机记录' : '如 www 或 @'}" /></label>
           <label>记录类型
             <select id="bulk-rtype" class="input">
-              ${['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'CAA'].map((t) => `<option value="${t}">${t}</option>`).join('')}
+              ${isQuery ? '<option value="">全部类型</option>' : ''}${isReplace ? '<option value="">请选择类型</option>' : ''}${rtypeOptions}
             </select>
           </label>
-          ${needValue ? `<label>记录值${op === 'delete' ? '（校验用）' : ''}<input id="bulk-value" class="input" placeholder="如 1.2.3.4" /></label>` : ''}
-          ${needValue ? `<label>TTL（秒，留空默认 600）<input id="bulk-ttl" class="input" type="number" min="1" max="86400" placeholder="600" /></label>` : ''}
+          ${isReplace ? `
+            <label>旧记录值（必填，精确匹配）<input id="bulk-from" class="input" placeholder="如 a.com" /></label>
+            <label>新记录值（必填）<input id="bulk-to" class="input" placeholder="如 b.com" /></label>
+            <p class="muted">将替换选中域名下所有类型匹配、值等于旧记录值的记录；主机记录、TTL、线路等字段保持不变。</p>
+          ` : `<label>${valueLabel}<input id="bulk-value" class="input" placeholder="如 1.2.3.4" /></label>`}
+          ${isQuery || isReplace ? '' : `<label>TTL（秒，留空默认 600）<input id="bulk-ttl" class="input" type="number" min="1" max="86400" placeholder="600" /></label>`}
           ${needPolicy ? `<label>若域名已存在该记录
             <select id="bulk-conflict" class="input">
               <option value="skip">跳过（保留原记录）</option>
@@ -265,8 +279,26 @@ import AppLayout from '../../components/AppLayout.astro';
       mask.querySelector('#bulk-submit').addEventListener('click', async (e) => {
         const host = mask.querySelector('#bulk-host').value.trim();
         const rtype = mask.querySelector('#bulk-rtype').value;
-        const value = needValue ? mask.querySelector('#bulk-value').value.trim() : '';
-        const ttlRaw = needValue ? mask.querySelector('#bulk-ttl').value : '';
+        if (isReplace) {
+          const fromValue = mask.querySelector('#bulk-from').value.trim();
+          const toValue = mask.querySelector('#bulk-to').value.trim();
+          if (!rtype) return toast('请选择记录类型', 'err');
+          if (!fromValue) return toast('请填写旧记录值', 'err');
+          if (!toValue) return toast('请填写新记录值', 'err');
+          await busy(e.target, async () => {
+            try {
+              const r = await runBulk('replace', host, rtype, '', null, null, fromValue, toValue);
+              mask.remove();
+              showBulkResult(r, op);
+            } catch (err) { toast(err.message, 'err'); }
+          });
+          return;
+        }
+        const value = mask.querySelector('#bulk-value').value.trim();
+        if (isQuery && !host && !value) {
+          return toast('主机记录与记录值至少填写一项', 'err');
+        }
+        const ttlRaw = isQuery ? '' : mask.querySelector('#bulk-ttl').value;
         const ttl = ttlRaw ? parseInt(ttlRaw, 10) : null;
         const onConflict = needPolicy ? mask.querySelector('#bulk-conflict').value : null;
         await busy(e.target, async () => {
@@ -279,9 +311,13 @@ import AppLayout from '../../components/AppLayout.astro';
       });
     }
 
-    async function runBulk(op, host, rtype, value, ttl, onConflict) {
-      const body = { op, domain_ids: [...state.selected].map(Number), host, rtype };
-      if (op !== 'query') body.value = value;
+    async function runBulk(op, host, rtype, value, ttl, onConflict, fromValue, toValue) {
+      const body = { op, domain_ids: [...state.selected].map(Number) };
+      if (host) body.host = host;
+      if (rtype) body.rtype = rtype;
+      if (value) body.value = value;
+      if (fromValue) body.from_value = fromValue;
+      if (toValue) body.to_value = toValue;
       if (ttl) body.ttl = ttl;
       if (onConflict) body.on_conflict = onConflict;
       return await api('/api/v1/records/batch', { method: 'POST', body });
@@ -292,25 +328,33 @@ import AppLayout from '../../components/AppLayout.astro';
       const s = r.summary || {};
       const statusLabels = {
         created: '已创建', updated: '已更新', deleted: '已删除', skipped: '已跳过',
-        not_found: '未找到', failed: '失败', ok: '成功',
+        not_found: '未找到', partial: '部分成功', failed: '失败', ok: '成功',
       };
+      const badgeClass = (status) => status === 'failed' ? 'err' : status === 'partial' ? 'warn' : 'ok';
       const rows = (r.results || []).map((it) => {
         const label = statusLabels[it.status] || it.status;
-        const reason = it.reason ? ` — ${esc(it.reason)}` : '';
+        const replaceInfo = op === 'replace' && it.matched
+          ? `（替换 ${it.replaced || 0} 条${it.failed_records ? `，失败 ${it.failed_records} 条` : ''}）`
+          : '';
+        const reason = it.reason && !(op === 'replace' && it.status === 'updated') ? ` — ${esc(it.reason)}` : '';
         const recs = (it.records || []).map((rec) => `${esc(rec.rtype)} ${esc(rec.host)} = ${esc(rec.value)}（TTL ${rec.ttl}）`).join('<br/>');
-        return `<li><span class="badge ${it.status === 'failed' ? 'err' : 'ok'}">${label}</span> ${esc(it.domain || `#${it.domain_id}`)}${reason}${recs ? `<div class="bulk-recs">${recs}</div>` : ''}</li>`;
+        const domainName = esc(it.domain || `#${it.domain_id}`);
+        const domain = op === 'query' && it.domain
+          ? `<a class="link-strong" href="/domains/detail?id=${encodeURIComponent(it.domain_id)}" title="查看该域名解析记录">${domainName}</a>`
+          : domainName;
+        return `<li><span class="badge ${badgeClass(it.status)}">${label}</span> ${domain}${replaceInfo}${reason}${recs ? `<div class="bulk-recs">${recs}</div>` : ''}</li>`;
       }).join('');
       const mask = modalFrame(`${BULK_OP_LABELS[op] || op} · 结果`, `
         <div class="bulk-summary">
           共 ${s.total ?? (r.results || []).length} 个域名：
-          ${['created', 'updated', 'deleted', 'skipped', 'not_found', 'failed']
+          ${['created', 'updated', 'deleted', 'skipped', 'not_found', 'partial', 'failed']
             .filter((k) => s[k])
             .map((k) => `<span>${statusLabels[k]} ${s[k]}</span>`).join('')}
         </div>
         <ul class="bulk-results">${rows}</ul>
       `, `<button class="btn primary" data-close>关闭</button>`);
       mask.addEventListener('click', (e) => {
-        if (e.target.hasAttribute('data-close') || e.target.closest('[data-close]')) render();
+        if (e.target === mask || e.target.hasAttribute('data-close') || e.target.closest('[data-close]')) render();
       });
     }
 

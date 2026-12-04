@@ -749,6 +749,32 @@ input::placeholder { color: var(--text-muted); }
   border: 1px solid var(--line); border-radius: 10px; background: var(--primary-soft);
 }
 .bulk-toolbar .bulk-count { font-size: 13px; color: var(--text); }
+/* 勾选框：不继承全局文本输入框的高度/边框/焦点阴影，保留原生外观 */
+.bulk-check,
+#bulk-check-all {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  box-shadow: none;
+  accent-color: var(--primary);
+  appearance: auto;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.bulk-check:focus,
+#bulk-check-all:focus {
+  outline: none;
+  border: 0;
+  box-shadow: none;
+}
+.bulk-check:focus-visible,
+#bulk-check-all:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
 .bulk-form { display: flex; flex-direction: column; gap: 12px; }
 .bulk-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .bulk-confirm p { margin: 0 0 8px; }

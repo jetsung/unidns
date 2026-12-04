@@ -600,7 +600,9 @@ pub enum BulkOp {
     Delete,
     /// 改：upsert（存在即更新、不存在即新增）
     Set,
-    /// 查：主机记录完全匹配查询
+    /// 替换：按记录类型 + 旧值精确匹配，更新全部命中记录的值
+    Replace,
+    /// 查：主机记录和/或记录值精确匹配查询
     Query,
 }
 
@@ -608,10 +610,16 @@ pub enum BulkOp {
 pub struct BulkRecordRequest {
     pub op: BulkOp,
     pub domain_ids: Vec<i64>,
+    /// 查询与替换操作可省略；其余操作必填
+    #[serde(default)]
     pub host: String,
     /// 查询操作可选；其余操作必填
     pub rtype: Option<String>,
     pub value: Option<String>,
+    /// 仅 replace 使用：旧记录值（精确匹配）
+    pub from_value: Option<String>,
+    /// 仅 replace 使用：新记录值
+    pub to_value: Option<String>,
     pub ttl: Option<u64>,
     /// 仅 create 使用：skip（默认）| update
     pub on_conflict: Option<String>,
@@ -633,7 +641,28 @@ fn bulk_result(
     })
 }
 
-/// POST /api/v1/records/batch —— 跨域名批量解析记录操作（增/删/改/查）。
+/// 替换操作单域名结果：附带命中/成功/失败条数。
+fn bulk_replace_result(
+    domain: &DomainRow,
+    status: &str,
+    matched: usize,
+    replaced: usize,
+    failed: usize,
+    reason: Option<String>,
+) -> Value {
+    json!({
+        "domain_id": domain.id,
+        "domain": domain.name,
+        "status": status,
+        "reason": reason,
+        "records": [],
+        "matched": matched,
+        "replaced": replaced,
+        "failed_records": failed,
+    })
+}
+
+/// POST /api/v1/records/batch —— 跨域名批量解析记录操作（增/删/改/替换/查）。
 pub async fn bulk_records(
     State(state): State<SharedState>,
     ApiJson(req): ApiJson<BulkRecordRequest>,
@@ -647,27 +676,45 @@ pub async fn bulk_records(
             "domain_ids 单次最多 200 个域名".into(),
         ));
     }
-    if req.host.trim().is_empty() {
+    let is_query = matches!(req.op, BulkOp::Query);
+    let is_replace = matches!(req.op, BulkOp::Replace);
+    let is_write = matches!(req.op, BulkOp::Create | BulkOp::Set | BulkOp::Delete);
+    let host = req.host.trim();
+    let value = req.value.as_deref().unwrap_or("").trim();
+    let from_value = req.from_value.as_deref().unwrap_or("").trim();
+    let to_value = req.to_value.as_deref().unwrap_or("").trim();
+    if !is_query && !is_replace && host.is_empty() {
         return Err(AppError::BadRequest(
             "主机记录（host）不能为空，根记录请使用 @".into(),
         ));
     }
-    let need_rtype = !matches!(req.op, BulkOp::Query);
-    let rtype = req.rtype.clone().unwrap_or_default();
-    if need_rtype {
-        if rtype.is_empty() {
-            return Err(AppError::BadRequest("记录类型（rtype）不能为空".into()));
-        }
-        if !ALLOWED_TYPES.contains(&rtype.as_str()) {
-            return Err(AppError::BadRequest(format!(
-                "不支持的记录类型 {rtype}，允许: {}",
-                ALLOWED_TYPES.join("/")
-            )));
-        }
+    if is_query && host.is_empty() && value.is_empty() {
+        return Err(AppError::BadRequest(
+            "查询至少需要主机记录（host）或记录值（value）之一".into(),
+        ));
     }
-    let is_write = matches!(req.op, BulkOp::Create | BulkOp::Set | BulkOp::Delete);
-    if is_write && req.value.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    let rtype = req.rtype.as_deref().unwrap_or("").trim();
+    if !rtype.is_empty() && !ALLOWED_TYPES.contains(&rtype) {
+        return Err(AppError::BadRequest(format!(
+            "不支持的记录类型 {rtype}，允许: {}",
+            ALLOWED_TYPES.join("/")
+        )));
+    }
+    if !is_query && rtype.is_empty() {
+        return Err(AppError::BadRequest("记录类型（rtype）不能为空".into()));
+    }
+    if is_write && value.is_empty() {
         return Err(AppError::BadRequest("记录值（value）不能为空".into()));
+    }
+    if is_replace {
+        if from_value.is_empty() {
+            return Err(AppError::BadRequest(
+                "旧记录值（from_value）不能为空".into(),
+            ));
+        }
+        if to_value.is_empty() {
+            return Err(AppError::BadRequest("新记录值（to_value）不能为空".into()));
+        }
     }
     let on_conflict = match req.on_conflict.as_deref() {
         None | Some("skip") => "skip",
@@ -681,7 +728,7 @@ pub async fn bulk_records(
 
     let mut results = Vec::with_capacity(req.domain_ids.len());
     for domain_id in &req.domain_ids {
-        let result = bulk_apply_to_domain(&state, &req, &rtype, on_conflict, *domain_id).await;
+        let result = bulk_apply_to_domain(&state, &req, rtype, on_conflict, *domain_id).await;
         match result {
             Ok(v) => results.push(v),
             // 域名级硬错误（加载失败等）：记录失败，继续处理其余域名
@@ -705,6 +752,7 @@ pub async fn bulk_records(
         "deleted": count("deleted"),
         "skipped": count("skipped"),
         "not_found": count("not_found"),
+        "partial": count("partial"),
         "failed": count("failed"),
     });
     Ok(Json(
@@ -725,37 +773,55 @@ async fn bulk_apply_to_domain(
     let value = req.value.as_deref().unwrap_or("").trim().to_string();
     let ttl = req.ttl.unwrap_or(600);
 
-    // 查找精确匹配（host 完全相等）的记录；rtype 为空表示不限类型（仅查询）
-    let find_matching = |include_rtype: bool| {
-        let filter_rtype = if include_rtype { Some(rtype) } else { None };
-        async move {
-            match filter_rtype {
-                Some(rt) => {
-                    sqlx::query_as::<_, RecordRow>(
-                        "SELECT * FROM records WHERE domain_id = ? AND host = ? AND rtype = ? ORDER BY id",
-                    )
-                    .bind(domain_id)
-                    .bind(host)
-                    .bind(rt)
-                    .fetch_all(&state.pool)
-                    .await
-                }
-                None => {
-                    sqlx::query_as::<_, RecordRow>(
-                        "SELECT * FROM records WHERE domain_id = ? AND host = ? ORDER BY id",
-                    )
-                    .bind(domain_id)
-                    .bind(host)
-                    .fetch_all(&state.pool)
-                    .await
+    match req.op {
+        BulkOp::Replace => {
+            let from_value = req.from_value.as_deref().unwrap_or("").trim();
+            let to_value = req.to_value.as_deref().unwrap_or("").trim();
+            let records = query_matching_records(state, domain_id, host, from_value, rtype).await?;
+            if records.is_empty() {
+                return Ok(bulk_replace_result(&domain, "not_found", 0, 0, 0, None));
+            }
+            let matched = records.len();
+            let mut replaced = 0;
+            let mut errors = Vec::new();
+            for record in &records {
+                match do_update_record(
+                    state,
+                    record.id,
+                    RecordUpdate {
+                        value: Some(to_value.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    Ok(()) => replaced += 1,
+                    Err(e) => errors.push(e.to_string()),
                 }
             }
+            let failed = matched - replaced;
+            let (status, reason) = if failed == 0 {
+                ("updated", Some(format!("已替换 {replaced} 条记录")))
+            } else if replaced == 0 {
+                (
+                    "failed",
+                    Some(format!("替换失败 {failed} 条：{}", errors.join("；"))),
+                )
+            } else {
+                (
+                    "partial",
+                    Some(format!(
+                        "成功替换 {replaced} 条，失败 {failed} 条：{}",
+                        errors.join("；")
+                    )),
+                )
+            };
+            Ok(bulk_replace_result(
+                &domain, status, matched, replaced, failed, reason,
+            ))
         }
-    };
-
-    match req.op {
         BulkOp::Query => {
-            let records = find_matching(false).await?;
+            let records = query_matching_records(state, domain_id, host, &value, rtype).await?;
             let items = records
                 .iter()
                 .map(|r| record_json(r, &domain, &account))
@@ -763,7 +829,7 @@ async fn bulk_apply_to_domain(
             Ok(bulk_result(&domain, "ok", None, items))
         }
         BulkOp::Delete => {
-            let records = find_matching(true).await?;
+            let records = find_exact_records(state, domain_id, host, rtype).await?;
             let Some(record) = records.first() else {
                 return Ok(bulk_result(&domain, "not_found", None, vec![]));
             };
@@ -771,7 +837,7 @@ async fn bulk_apply_to_domain(
             Ok(bulk_result(&domain, "deleted", None, vec![]))
         }
         BulkOp::Create | BulkOp::Set => {
-            let records = find_matching(true).await?;
+            let records = find_exact_records(state, domain_id, host, rtype).await?;
             if let Some(existing) = records.first() {
                 if matches!(req.op, BulkOp::Create) && on_conflict == "skip" {
                     return Ok(bulk_result(&domain, "skipped", None, vec![]));
@@ -802,6 +868,49 @@ async fn bulk_apply_to_domain(
             Ok(bulk_result(&domain, "created", None, vec![]))
         }
     }
+}
+
+/// 查找同域名、同主机记录与同类型的本地记录，按 id 排序（写操作用）。
+async fn find_exact_records(
+    state: &SharedState,
+    domain_id: i64,
+    host: &str,
+    rtype: &str,
+) -> Result<Vec<RecordRow>, sqlx::Error> {
+    sqlx::query_as::<_, RecordRow>(
+        "SELECT * FROM records WHERE domain_id = ? AND host = ? AND rtype = ? ORDER BY id",
+    )
+    .bind(domain_id)
+    .bind(host)
+    .bind(rtype)
+    .fetch_all(&state.pool)
+    .await
+}
+
+/// 按可选条件查询本地记录（查询用）：host/value 精确匹配，rtype 非空时参与过滤。
+async fn query_matching_records(
+    state: &SharedState,
+    domain_id: i64,
+    host: &str,
+    value: &str,
+    rtype: &str,
+) -> Result<Vec<RecordRow>, sqlx::Error> {
+    let mut qb =
+        sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM records WHERE domain_id = ");
+    qb.push_bind(domain_id);
+    if !host.is_empty() {
+        qb.push(" AND host = ").push_bind(host);
+    }
+    if !value.is_empty() {
+        qb.push(" AND value = ").push_bind(value);
+    }
+    if !rtype.is_empty() {
+        qb.push(" AND rtype = ").push_bind(rtype);
+    }
+    qb.push(" ORDER BY id");
+    qb.build_query_as::<RecordRow>()
+        .fetch_all(&state.pool)
+        .await
 }
 
 /// 删除单条记录并回写平台（平台侧不存在时按幂等成功处理）。
@@ -1718,7 +1827,9 @@ mod tests {
         let mock = mocks.get("a").unwrap().clone();
         {
             let mut guard = mock.state.lock().await;
-            *guard = MockState::default().with_zone("example.com");
+            *guard = MockState::default()
+                .with_zone("example.com")
+                .with_zone("example.net");
         }
         let app = router(state.clone());
         let cookie = login_for_test(&app).await;
@@ -1877,6 +1988,270 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_records_query_by_value_and_combined_conditions() {
+        let (app, cookie, _mock, _state, domain_id) = bulk_test_setup().await;
+        let url = "/api/v1/records/batch";
+
+        for (host, rtype, value) in [
+            ("www", "A", "192.0.2.10"),
+            ("api", "A", "192.0.2.10"),
+            ("www", "AAAA", "2001:db8::1"),
+        ] {
+            let body = format!(
+                r#"{{"op":"set","domain_ids":[{domain_id}],"host":"{host}","rtype":"{rtype}","value":"{value}"}}"#
+            );
+            let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+            assert_eq!(res.status(), 200, "{body}");
+        }
+
+        // 仅按记录值查询（提交值含首尾空白）：命中两条 A 记录
+        let body = format!(r#"{{"op":"query","domain_ids":[{domain_id}],"value":" 192.0.2.10 "}}"#);
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        assert_eq!(res.status(), 200);
+        let body = body_json(res).await;
+        assert_eq!(body["results"][0]["status"], "ok");
+        let records = body["results"][0]["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        let mut hosts: Vec<&str> = records.iter().filter_map(|r| r["host"].as_str()).collect();
+        hosts.sort_unstable();
+        assert_eq!(hosts, vec!["api", "www"]);
+
+        // 主机记录 + 记录值组合：仅命中同时满足两者的记录
+        let body = format!(
+            r#"{{"op":"query","domain_ids":[{domain_id}],"host":"www","value":"192.0.2.10"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        let records = body["results"][0]["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["host"], "www");
+        assert_eq!(records[0]["rtype"], "A");
+        assert_eq!(records[0]["value"], "192.0.2.10");
+
+        // 主机记录 + 类型：rtype 可选且提供时参与过滤
+        let body =
+            format!(r#"{{"op":"query","domain_ids":[{domain_id}],"host":"www","rtype":"AAAA"}}"#);
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        let records = body["results"][0]["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["rtype"], "AAAA");
+
+        // 记录值 + 类型
+        let body = format!(
+            r#"{{"op":"query","domain_ids":[{domain_id}],"value":"192.0.2.10","rtype":"A"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        assert_eq!(body["results"][0]["records"].as_array().unwrap().len(), 2);
+
+        // 查询条件全空（host 缺省或全为空白）→ 400
+        for bad in [
+            format!(r#"{{"op":"query","domain_ids":[{domain_id}]}}"#),
+            format!(r#"{{"op":"query","domain_ids":[{domain_id}],"host":"  ","value":"  "}}"#),
+            // 非查询操作仍要求 host
+            format!(
+                r#"{{"op":"create","domain_ids":[{domain_id}],"rtype":"A","value":"1.2.3.4"}}"#
+            ),
+            // 查询提供的类型也必须受支持
+            format!(r#"{{"op":"query","domain_ids":[{domain_id}],"host":"www","rtype":"PTR"}}"#),
+        ] {
+            let res = req(&app, "POST", url, Some(&bad), Some(&cookie)).await;
+            assert_eq!(res.status(), 400, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_records_replace_by_value() {
+        let (app, cookie, _mock, state, _domain_id) = bulk_test_setup().await;
+        let url = "/api/v1/records/batch";
+        let domain_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM domains ORDER BY id")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(domain_ids.len(), 2);
+        let (d1, d2) = (domain_ids[0], domain_ids[1]);
+
+        // 两个域名预置：d1 两条 MX = a.com + 一条 MX = x.com；d2 一条 MX = a.com
+        for (domain, host, rtype, value) in [
+            (d1, "@", "MX", "a.com"),
+            (d1, "mail", "MX", "a.com"),
+            (d1, "other", "MX", "x.com"),
+            (d2, "@", "MX", "a.com"),
+            (d2, "other", "MX", "x.com"),
+        ] {
+            let body = format!(
+                r#"{{"op":"create","domain_ids":[{domain}],"host":"{host}","rtype":"{rtype}","value":"{value}"}}"#
+            );
+            let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+            assert_eq!(res.status(), 200, "{body}");
+            assert_eq!(body_json(res).await["results"][0]["status"], "created");
+        }
+
+        // 跨域名替换：rtype + 旧值精确匹配，命中多条全部更新
+        let body = format!(
+            r#"{{"op":"replace","domain_ids":[{d1},{d2}],"rtype":"MX","from_value":"a.com","to_value":"b.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        assert_eq!(res.status(), 200);
+        let body = body_json(res).await;
+        assert_eq!(body["summary"]["updated"], 2);
+        assert_eq!(body["summary"]["partial"], 0);
+        assert_eq!(body["results"][0]["status"], "updated");
+        assert_eq!(body["results"][0]["matched"], 2);
+        assert_eq!(body["results"][0]["replaced"], 2);
+        assert_eq!(body["results"][1]["status"], "updated");
+        assert_eq!(body["results"][1]["matched"], 1);
+        assert_eq!(body["results"][1]["replaced"], 1);
+
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM records WHERE domain_id = ? AND rtype = 'MX' AND value = 'b.com'",
+        )
+        .bind(d1)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 2, "d1 两条命中记录都应替换");
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM records WHERE domain_id = ? AND rtype = 'MX' AND value = 'x.com'",
+        )
+        .bind(d1)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "未命中的记录值不应改变");
+        let hosts: Vec<String> = sqlx::query_scalar(
+            "SELECT host FROM records WHERE domain_id = ? AND rtype = 'MX' AND value = 'b.com' ORDER BY host",
+        )
+        .bind(d1)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(hosts, vec!["@", "mail"], "替换不应改动主机记录");
+        let (ttl, rtype): (i64, String) = sqlx::query_as(
+            "SELECT ttl, rtype FROM records WHERE domain_id = ? AND host = 'www' AND rtype = 'A'",
+        )
+        .bind(d1)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!((ttl, rtype.as_str()), (600, "A"), "其他类型记录不应改变");
+
+        // 可选 host 过滤：仅 host=filter 的 c.com 被替换
+        for (host, value) in [("filter", "c.com"), ("filter2", "c.com")] {
+            let body = format!(
+                r#"{{"op":"create","domain_ids":[{d1}],"host":"{host}","rtype":"MX","value":"{value}"}}"#
+            );
+            let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+            assert_eq!(res.status(), 200);
+        }
+        let body = format!(
+            r#"{{"op":"replace","domain_ids":[{d1}],"host":"filter","rtype":"MX","from_value":"c.com","to_value":"d.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        assert_eq!(body["results"][0]["status"], "updated");
+        assert_eq!(body["results"][0]["replaced"], 1);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM records WHERE domain_id = ? AND host = 'filter2' AND value = 'c.com'",
+        )
+        .bind(d1)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "host 过滤外的记录不应改变");
+
+        // 无命中：not_found，不创建记录
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let body = format!(
+            r#"{{"op":"replace","domain_ids":[{d1}],"rtype":"MX","from_value":"missing.com","to_value":"new.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        assert_eq!(body["results"][0]["status"], "not_found");
+        assert_eq!(body["results"][0]["matched"], 0);
+        assert_eq!(body["results"][0]["replaced"], 0);
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "无命中替换不应创建记录");
+    }
+
+    #[tokio::test]
+    async fn bulk_records_replace_partial_and_failed() {
+        let (app, cookie, mock, state, domain_id) = bulk_test_setup().await;
+        let url = "/api/v1/records/batch";
+
+        for host in ["@", "mail"] {
+            let body = format!(
+                r#"{{"op":"create","domain_ids":[{domain_id}],"host":"{host}","rtype":"MX","value":"a.com"}}"#
+            );
+            let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+            assert_eq!(res.status(), 200);
+        }
+
+        // 第一次更新失败、第二次成功 → partial，并返回成功/失败条数
+        mock.state.lock().await.fail_update = Some(ProviderError::Api {
+            code: "boom".into(),
+            message: "模拟更新失败".into(),
+        });
+        let body = format!(
+            r#"{{"op":"replace","domain_ids":[{domain_id}],"rtype":"MX","from_value":"a.com","to_value":"b.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        assert_eq!(res.status(), 200);
+        let body = body_json(res).await;
+        let result = &body["results"][0];
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["matched"], 2);
+        assert_eq!(result["replaced"], 1);
+        assert_eq!(result["failed_records"], 1);
+        assert!(result["reason"].as_str().unwrap().contains("成功替换 1 条"));
+        assert_eq!(body["summary"]["partial"], 1);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM records WHERE domain_id = ? AND rtype = 'MX' AND value = 'b.com'",
+        )
+        .bind(domain_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM records WHERE domain_id = ? AND rtype = 'MX' AND value = 'a.com'",
+        )
+        .bind(domain_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "失败的记录应保持旧值");
+
+        // 全部失败 → failed
+        let body = format!(
+            r#"{{"op":"create","domain_ids":[{domain_id}],"host":"fail","rtype":"MX","value":"c.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        assert_eq!(res.status(), 200);
+        mock.state.lock().await.fail_update = Some(ProviderError::Api {
+            code: "boom".into(),
+            message: "模拟更新失败".into(),
+        });
+        let body = format!(
+            r#"{{"op":"replace","domain_ids":[{domain_id}],"rtype":"MX","from_value":"c.com","to_value":"d.com"}}"#
+        );
+        let res = req(&app, "POST", url, Some(&body), Some(&cookie)).await;
+        let body = body_json(res).await;
+        assert_eq!(body["results"][0]["status"], "failed");
+        assert_eq!(body["results"][0]["matched"], 1);
+        assert_eq!(body["results"][0]["replaced"], 0);
+        assert_eq!(body["results"][0]["failed_records"], 1);
+        assert_eq!(body["summary"]["failed"], 1);
+    }
+
+    #[tokio::test]
     async fn bulk_records_validation_and_auth() {
         let (app, cookie, _mock, state, domain_id) = bulk_test_setup().await;
         let url = "/api/v1/records/batch";
@@ -1885,7 +2260,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 空域名集合 / 超限 / 非法类型 / 非法冲突策略 → 400 且不执行
+        // 空域名集合 / 超限 / 非法类型 / 非法冲突策略 / 替换缺少必填项 → 400 且不执行
         for bad in [
             r#"{"op":"create","domain_ids":[],"host":"a","rtype":"A","value":"1.1.1.1"}"#
                 .to_string(),
@@ -1901,6 +2276,19 @@ mod tests {
             ),
             format!(
                 r#"{{"op":"create","domain_ids":[{domain_id}],"host":"a","rtype":"A","value":"1.1.1.1","on_conflict":"boom"}}"#
+            ),
+            // 替换缺少旧值 / 新值 / 类型，或值为空白
+            format!(
+                r#"{{"op":"replace","domain_ids":[{domain_id}],"rtype":"MX","to_value":"b.com"}}"#
+            ),
+            format!(
+                r#"{{"op":"replace","domain_ids":[{domain_id}],"rtype":"MX","from_value":"a.com"}}"#
+            ),
+            format!(
+                r#"{{"op":"replace","domain_ids":[{domain_id}],"from_value":"a.com","to_value":"b.com"}}"#
+            ),
+            format!(
+                r#"{{"op":"replace","domain_ids":[{domain_id}],"rtype":"MX","from_value":"  ","to_value":"b.com"}}"#
             ),
         ] {
             let res = req(&app, "POST", url, Some(&bad), Some(&cookie)).await;
