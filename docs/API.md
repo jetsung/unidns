@@ -157,6 +157,7 @@ HTTP 状态与错误码：
 | `DescribeDomains` | 验证、域名列表 | `PageNumber`、`PageSize`（100） | `Domains.Domain[]`：`DomainName`、`Remark`；不返回 `Status`，统一记 `active` |
 | `DescribeDomainNs` | 过滤未托管域名 | `DomainName` | `AllAliDns`：`true` 表示 NS 全部指向阿里云解析 |
 | `DescribeDomainRecords` | 解析记录列表 | `DomainName`、`PageNumber`、`PageSize`（100） | `DomainRecords.Record[]`：`RecordId`、`RR`、`Type`、`Value`、`TTL`、`Line`、`Status`、`Remark` |
+| `DescribeDomainRecordInfo` | 读取单条记录（重复错误核对） | `RecordId` | 返回 `RecordId`、`RR`、`Type`、`Value`、`TTL`、`Line`、`Status`、`Remark` |
 | `AddDomainRecord` | 创建记录 | `DomainName`、`RR`、`Type`、`Value`、`TTL`、`Line`（默认 `default`） | 返回 `RecordId`；主接口不支持备注 |
 | `UpdateDomainRecord` | 修改记录 | `RecordId`、`RR`、`Type`、`Value`、`TTL`、`Line` | 主接口不支持备注 |
 | `UpdateDomainRecordRemark` | 写记录备注 | `RecordId`、`Remark` | 创建后或每次修改后单独调用，空串清除 |
@@ -172,6 +173,10 @@ HTTP 状态与错误码：
 - 创建记录时若带备注，创建成功后再调用 `UpdateDomainRecordRemark` 回写。
 - 修改记录时无论备注是否变化，都会调用一次 `UpdateDomainRecordRemark`（空串表示清除），
   保证上游与本地备注一致。
+- `UpdateDomainRecord` 返回 `DomainRecordDuplicate` 时，先调用
+  `DescribeDomainRecordInfo` 核对当前记录：主机记录、类型、值、TTL、线路均已与目标一致
+  时视为幂等成功（例如只改备注或原样保存），继续回写备注；未达到目标状态时返回明确的
+  重复/冲突错误，且不写备注。核对调用失败时按失败处理，不误报成功。
 - 分页以单页返回条数是否小于 100 判断结束。
 
 ### 3.4 错误码归一
