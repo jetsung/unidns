@@ -41,6 +41,12 @@ import AppLayout from '../../components/AppLayout.astro';
       q.set('page_size', state.page_size);
       const { total, page, page_size, items } = await api('/api/v1/domains' + (q.toString() ? `?${q}` : ''));
 
+      // 勾选仅作用于当前页：清理已不在当前列表中的历史选中项，避免计数与复选框不一致
+      const pageIds = new Set(items.map((d) => d.id));
+      for (const id of state.selected) {
+        if (!pageIds.has(id)) state.selected.delete(id);
+      }
+
       // 状态列排序权重：正常 < 待生效 < 已暂停 < 异常 < 未知
       function statusRank(s) {
         const v = String(s || '').trim().toLowerCase();
@@ -108,8 +114,9 @@ import AppLayout from '../../components/AppLayout.astro';
           <button class="btn" id="f-apply">筛选</button>
           <span class="count">共 ${total} 个域名</span>
         </div>
-        <div class="bulk-toolbar ${state.selected.size ? '' : 'hidden'}" id="bulk-toolbar">
-          <span class="bulk-count">已选 <b>${state.selected.size}</b> 个域名</span>
+        <div class="card card-table">${tableHtml}</div>
+        <div class="bulk-toolbar ${state.selected.size ? '' : 'hidden'}" id="bulk-toolbar" role="region" aria-label="批量操作">
+          <span class="bulk-count" aria-live="polite">已选 <b>${state.selected.size}</b> 个域名</span>
           <button class="btn" data-bulk="create">批量新增</button>
           <button class="btn" data-bulk="set">批量修改</button>
           <button class="btn" data-bulk="replace">批量替换</button>
@@ -117,8 +124,8 @@ import AppLayout from '../../components/AppLayout.astro';
           <button class="btn" data-bulk="query">查询记录值</button>
           <button class="btn" id="bulk-clear">取消选择</button>
         </div>
-        <div class="card card-table">${tableHtml}</div>
-        ${pager({ total, page, page_size })}`;
+        ${pager({ total, page, page_size })}
+        <div class="bulk-spacer ${state.selected.size ? '' : 'hidden'}" aria-hidden="true"></div>`;
 
       bindPager((p) => { state.page = p; state.selected.clear(); render(); }, (s) => { state.page_size = s; state.page = 1; state.selected.clear(); render(); });
 
@@ -145,10 +152,13 @@ import AppLayout from '../../components/AppLayout.astro';
         });
       });
       // 批量操作：勾选、全选、取消选择、工具栏入口
+      // dataset 中的 id 是字符串，而 API 返回的域名 id 是数字；统一转为数字，
+      // 保证重渲染（如从详情页后退）时 state.selected.has(d.id) 能恢复勾选状态。
+      const domainId = (cb) => Number(cb.dataset.id);
       document.querySelectorAll('.bulk-check').forEach((cb) => {
         cb.addEventListener('change', () => {
-          if (cb.checked) state.selected.add(cb.dataset.id);
-          else state.selected.delete(cb.dataset.id);
+          if (cb.checked) state.selected.add(domainId(cb));
+          else state.selected.delete(domainId(cb));
           updateBulkToolbar();
         });
       });
@@ -158,8 +168,8 @@ import AppLayout from '../../components/AppLayout.astro';
         checkAll.addEventListener('change', () => {
           document.querySelectorAll('.bulk-check').forEach((cb) => {
             cb.checked = checkAll.checked;
-            if (checkAll.checked) state.selected.add(cb.dataset.id);
-            else state.selected.delete(cb.dataset.id);
+            if (checkAll.checked) state.selected.add(domainId(cb));
+            else state.selected.delete(domainId(cb));
           });
           updateBulkToolbar();
         });

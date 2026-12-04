@@ -744,11 +744,32 @@ input::placeholder { color: var(--text-muted); }
 /* 域名列表页批量操作 */
 .hidden { display: none !important; }
 .bulk-toolbar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 10px 14px; margin-bottom: 12px;
-  border: 1px solid var(--line); border-radius: 10px; background: var(--primary-soft);
+  position: fixed;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+  max-width: min(920px, calc(100vw - 32px));
+  overflow-x: auto;
+  padding: 10px 14px;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  animation: bulkBarIn 0.18s ease-out;
+  scrollbar-width: none;
 }
-.bulk-toolbar .bulk-count { font-size: 13px; color: var(--text); }
+.bulk-toolbar::-webkit-scrollbar { display: none; }
+.bulk-toolbar .btn { flex: 0 0 auto; white-space: nowrap; }
+.bulk-toolbar .bulk-count { flex: 0 0 auto; font-size: 13px; color: var(--text); white-space: nowrap; }
+.bulk-spacer { height: 72px; }
+@keyframes bulkBarIn {
+  from { opacity: 0; transform: translate(-50%, 8px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bulk-toolbar { animation: none; }
+}
 /* 勾选框：不继承全局文本输入框的高度/边框/焦点阴影，保留原生外观 */
 .bulk-check,
 #bulk-check-all {
@@ -787,6 +808,13 @@ input::placeholder { color: var(--text-muted); }
 .bulk-results li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
 .bulk-recs { width: 100%; padding-left: 12px; color: var(--text-muted); word-break: break-all; }
 @media (max-width: 768px) {
-  .bulk-toolbar { gap: 6px; }
-  .bulk-toolbar .btn { flex: 1 1 40%; }
+  .bulk-toolbar {
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 20px);
+    padding: 8px 10px;
+    gap: 6px;
+    border-radius: 10px;
+  }
+  .bulk-toolbar .btn { flex: 0 0 auto; height: 32px; padding: 0 10px; font-size: 12.5px; }
+  .bulk-spacer { height: 64px; }
 }
