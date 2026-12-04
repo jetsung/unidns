@@ -82,6 +82,17 @@ impl AliyunProvider {
         Ok(ns_is_all_aliyun(&body))
     }
 
+    /// 读取单条记录当前状态：更新遇到重复错误时用于核对目标是否已生效。
+    async fn describe_record(&self, record_id: &str) -> Result<ProviderRecord, ProviderError> {
+        let mut params = BTreeMap::new();
+        params.insert("RecordId".into(), record_id.to_string());
+        let body = self.call("DescribeDomainRecordInfo", params).await?;
+        parse_record(&body).ok_or_else(|| ProviderError::Api {
+            code: "BadResponse".into(),
+            message: "阿里云记录详情缺少必要字段".into(),
+        })
+    }
+
     async fn call(
         &self,
         action: &str,
@@ -212,6 +223,29 @@ fn parse_record(v: &Value) -> Option<ProviderRecord> {
         weight: None,
         priority: None,
     })
+}
+
+/// 线路缺省按阿里云默认线路 `default` 处理；空串同样视为缺省。
+fn normalized_line(line: Option<&str>) -> &str {
+    line.map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("default")
+}
+
+/// 判断平台当前记录是否已达到更新目标（用于 `DomainRecordDuplicate` 下的幂等判定）。
+///
+/// 只比较会触发阿里云重复判定的 DNS 字段；备注由 `UpdateDomainRecordRemark` 单独回写，
+/// 启停、权重、优先级不属于本接口的更新语义，均不参与比较。
+fn record_matches_target(current: &ProviderRecord, target: &ProviderRecord) -> bool {
+    current.host.trim().eq_ignore_ascii_case(target.host.trim())
+        && current
+            .rtype
+            .trim()
+            .eq_ignore_ascii_case(target.rtype.trim())
+        && current.value.trim() == target.value.trim()
+        && current.ttl == target.ttl
+        && normalized_line(current.line.as_deref())
+            .eq_ignore_ascii_case(normalized_line(target.line.as_deref()))
 }
 
 #[async_trait]
@@ -356,7 +390,23 @@ impl DnsProvider for AliyunProvider {
             record.line.clone().unwrap_or_else(|| "default".into()),
         );
         let _ = zone; // 阿里云以 RecordId 定位，无需域名
-        self.call("UpdateDomainRecord", params).await?;
+        match self.call("UpdateDomainRecord", params).await {
+            Ok(_) => {}
+            // 阿里云在目标解析与现有记录一致（包括记录自身）时也返回重复错误：
+            // 先读取当前状态，确认目标已生效才按幂等成功处理，避免掩盖真实冲突。
+            Err(ProviderError::Api { code, .. }) if code == "DomainRecordDuplicate" => {
+                let current = self.describe_record(&record.provider_record_id).await?;
+                if !record_matches_target(&current, record) {
+                    return Err(ProviderError::Api {
+                        code: "DomainRecordDuplicate".into(),
+                        message: "目标记录与同域名、同主机记录、同类型、同线路的现有记录重复，\
+                                  当前记录未达到目标状态；请调整记录值/线路或先删除冲突记录"
+                            .into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
         // 主接口不支持备注：无论是否有备注输入，统一同步一次（幂等，空串清除）
         self.set_record_remark(
             zone,
@@ -588,6 +638,214 @@ mod tests {
             weight: None,
             priority: None,
         }
+    }
+
+    /// 按 Action 返回不同响应的 mock：UpdateDomainRecord 固定返回重复错误，
+    /// DescribeDomainRecordInfo 返回预设记录（None 表示服务端错误），备注接口成功。
+    #[derive(Clone)]
+    struct ScriptedState {
+        calls: std::sync::Arc<tokio::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
+        describe: std::sync::Arc<tokio::sync::Mutex<Option<Value>>>,
+    }
+
+    async fn scripted_handler(
+        axum::extract::State(state): axum::extract::State<ScriptedState>,
+        uri: axum::http::Uri,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let params: std::collections::HashMap<String, String> = uri
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let action = params.get("Action").cloned().unwrap_or_default();
+        state.calls.lock().await.push(params);
+        match action.as_str() {
+            "UpdateDomainRecord" => (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "Code": "DomainRecordDuplicate",
+                    "Message": "The DNS record already exists."
+                })),
+            )
+                .into_response(),
+            "DescribeDomainRecordInfo" => {
+                let describe = state.describe.lock().await.clone();
+                match describe {
+                    Some(body) => (axum::http::StatusCode::OK, axum::Json(body)).into_response(),
+                    None => (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "Code": "InternalError",
+                            "Message": "describe failed"
+                        })),
+                    )
+                        .into_response(),
+                }
+            }
+            _ => (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({})),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn spawn_scripted(describe: Option<Value>) -> (String, ScriptedState) {
+        use axum::{Router, routing::any};
+        let state = ScriptedState {
+            calls: Default::default(),
+            describe: std::sync::Arc::new(tokio::sync::Mutex::new(describe)),
+        };
+        let app = Router::new()
+            .route("/", any(scripted_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), state)
+    }
+
+    fn provider_for(base: &str) -> AliyunProvider {
+        AliyunProvider::new(AliyunCredentials {
+            access_key_id: "id".into(),
+            access_key_secret: "key".into(),
+        })
+        .with_endpoint(base)
+    }
+
+    fn test_zone() -> ProviderZone {
+        ProviderZone {
+            name: "example.com".into(),
+            provider_domain_id: String::new(),
+        }
+    }
+
+    async fn actions(state: &ScriptedState) -> Vec<String> {
+        state
+            .calls
+            .lock()
+            .await
+            .iter()
+            .map(|c| c["Action"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_target_comparison_semantics() {
+        let target = test_record(Some("new".into()));
+        let mut current = test_record(Some("old".into()));
+        // 主机记录/类型忽略大小写，值去首尾空白，线路缺省按 default，其余字段不参与比较
+        current.host = " WWW ".into();
+        current.rtype = "a".into();
+        current.value = " 1.2.3.4 ".into();
+        current.line = None;
+        current.enabled = false;
+        current.weight = Some(100);
+        current.priority = Some(10);
+        assert!(record_matches_target(&current, &target));
+
+        // TTL、值、线路不同 → 不算达到目标
+        current.ttl = 300;
+        assert!(!record_matches_target(&current, &target));
+        current.ttl = 600;
+        current.value = "1.2.3.5".into();
+        assert!(!record_matches_target(&current, &target));
+        current.value = "1.2.3.4".into();
+        current.line = Some("unicom".into());
+        assert!(!record_matches_target(&current, &target));
+
+        // 线路大小写不敏感；空白线路等同缺省
+        current.line = Some("DEFAULT".into());
+        assert!(record_matches_target(&current, &target));
+        let mut blank_line = target.clone();
+        blank_line.line = Some("  ".into());
+        assert!(record_matches_target(&current, &blank_line));
+    }
+
+    /// 重复错误 + 核对发现目标已生效：按幂等成功处理，继续回写备注。
+    #[tokio::test]
+    async fn duplicate_update_matching_target_is_idempotent() {
+        let (base, state) = spawn_scripted(Some(serde_json::json!({
+            "RecordId": "1",
+            "RR": "www",
+            "Type": "A",
+            "Value": "1.2.3.4",
+            "TTL": 600,
+            "Line": "default",
+            "Status": "Enable",
+            "Remark": "old"
+        })))
+        .await;
+        let p = provider_for(&base);
+        let target = test_record(Some("updated".into()));
+        let updated = p.update_record(&test_zone(), &target).await.unwrap();
+        assert_eq!(updated.host, target.host);
+        assert_eq!(updated.value, target.value);
+        assert_eq!(updated.remark.as_deref(), Some("updated"));
+
+        assert_eq!(
+            actions(&state).await,
+            [
+                "UpdateDomainRecord",
+                "DescribeDomainRecordInfo",
+                "UpdateDomainRecordRemark"
+            ]
+        );
+        let calls = state.calls.lock().await;
+        assert_eq!(calls[2]["Remark"], "updated");
+    }
+
+    /// 重复错误 + 当前记录未达到目标：返回真实冲突，且不写备注。
+    #[tokio::test]
+    async fn duplicate_update_conflict_returns_error_without_remark_write() {
+        let (base, state) = spawn_scripted(Some(serde_json::json!({
+            "RecordId": "1",
+            "RR": "www",
+            "Type": "A",
+            "Value": "9.9.9.9",
+            "TTL": 600,
+            "Line": "default",
+            "Status": "Enable"
+        })))
+        .await;
+        let p = provider_for(&base);
+        let err = p
+            .update_record(&test_zone(), &test_record(Some("updated".into())))
+            .await
+            .unwrap_err();
+        match err {
+            ProviderError::Api { code, message } => {
+                assert_eq!(code, "DomainRecordDuplicate");
+                assert!(message.contains("重复"), "{message}");
+            }
+            other => panic!("预期重复冲突错误，得到 {other:?}"),
+        }
+        assert_eq!(
+            actions(&state).await,
+            ["UpdateDomainRecord", "DescribeDomainRecordInfo"]
+        );
+    }
+
+    /// 重复错误 + 核对调用失败：返回失败，不按幂等成功处理，也不写备注。
+    #[tokio::test]
+    async fn duplicate_update_describe_failure_is_error() {
+        let (base, state) = spawn_scripted(None).await;
+        let p = provider_for(&base);
+        let err = p
+            .update_record(&test_zone(), &test_record(Some("updated".into())))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Api { .. } | ProviderError::Network(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            actions(&state).await,
+            ["UpdateDomainRecord", "DescribeDomainRecordInfo"]
+        );
     }
 
     /// 创建后与每次修改后调用 UpdateDomainRecordRemark；空串清除备注。

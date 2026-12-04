@@ -531,6 +531,37 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /records/batch:
+    post:
+      tags: [records]
+      summary: 跨域名批量记录操作
+      description: |
+        对 1–200 个域名执行同一类记录操作（create/set/replace/delete/query）。
+        逐域名串行执行，单个域名失败不中断整批；写操作实时回写所属平台。
+        - create：按 host+rtype 新增，on_conflict=skip 跳过已存在、update 覆盖第一条匹配记录。
+        - set：按 host+rtype upsert（存在即更新、不存在即创建）。
+        - replace：按 rtype+from_value 精确匹配（host 可选），替换全部命中记录的值为 to_value。
+        - delete：按 host+rtype 精确删除，不存在返回 not_found。
+        - query：按 host 和/或 value 精确查询（至少一项），rtype 可选。
+      operationId: bulkRecords
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkRecordRequest'
+      responses:
+        '200':
+          description: 批量操作结果（逐域名结果 + 汇总）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkRecordResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   # ============================================================
   # 同步 /sync
   # ============================================================
@@ -1158,6 +1189,137 @@ components:
         enabled:
           type: boolean
       required: [enabled]
+
+    # ---------- 批量记录操作 ----------
+    BulkOperation:
+      type: string
+      enum: [create, set, replace, delete, query]
+      description: 批量操作类型
+    BulkConflictPolicy:
+      type: string
+      enum: [skip, update]
+      default: skip
+      description: create 的冲突策略；skip 跳过已存在，update 覆盖第一条匹配记录
+    BulkRecordRequest:
+      type: object
+      description: |
+        条件必填：
+        - create/set/delete：host、rtype、value 非空
+        - replace：rtype、from_value、to_value 非空；host 可选
+        - query：host 与 value 至少一项非空；rtype 可选
+      properties:
+        op:
+          $ref: '#/components/schemas/BulkOperation'
+        domain_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+          minItems: 1
+          maxItems: 200
+          description: 目标域名 ID 列表（1–200 个）
+        host:
+          type: string
+          description: 主机记录（根记录为 @）；create/set/delete 必填，replace/query 可选
+        rtype:
+          $ref: '#/components/schemas/RecordType'
+        value:
+          type: string
+          description: |
+            记录值。create/set/delete 必填（delete 作为确认输入，不参与匹配）；
+            query 可选（与 host 至少填一项，去除首尾空白后精确匹配）。
+        from_value:
+          type: string
+          description: replace 必填，旧记录值（去除首尾空白后精确匹配，区分大小写）
+        to_value:
+          type: string
+          description: replace 必填，新记录值
+        ttl:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 86400
+          default: 600
+          description: create/set 的 TTL（1–86400 秒）
+        on_conflict:
+          $ref: '#/components/schemas/BulkConflictPolicy'
+      required: [op, domain_ids]
+    BulkRecordSummary:
+      type: object
+      properties:
+        total:
+          type: integer
+          format: int64
+        created:
+          type: integer
+          format: int64
+        updated:
+          type: integer
+          format: int64
+        deleted:
+          type: integer
+          format: int64
+        skipped:
+          type: integer
+          format: int64
+        not_found:
+          type: integer
+          format: int64
+        partial:
+          type: integer
+          format: int64
+          description: 部分成功（replace 部分记录更新失败）
+        failed:
+          type: integer
+          format: int64
+      required: [total, created, updated, deleted, skipped, not_found, partial, failed]
+    BulkRecordResult:
+      type: object
+      properties:
+        domain_id:
+          type: integer
+          format: int64
+        domain:
+          type: string
+          nullable: true
+          description: 域名名称；域名加载失败时为 null
+        status:
+          type: string
+          enum: [created, updated, deleted, skipped, not_found, partial, failed, ok]
+          description: 逐域名状态；query 为 ok
+        reason:
+          type: string
+          nullable: true
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+          description: query 返回记录列表；其他操作通常为空数组
+        matched:
+          type: integer
+          format: int64
+          description: replace 命中记录数
+        replaced:
+          type: integer
+          format: int64
+          description: replace 成功替换记录数
+        failed_records:
+          type: integer
+          format: int64
+          description: replace 失败记录数
+      required: [domain_id, domain, status, reason, records]
+    BulkRecordResponse:
+      type: object
+      properties:
+        op:
+          $ref: '#/components/schemas/BulkOperation'
+        summary:
+          $ref: '#/components/schemas/BulkRecordSummary'
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkRecordResult'
+      required: [op, summary, results]
 
     # ---------- 同步 ----------
     StartedSync:
