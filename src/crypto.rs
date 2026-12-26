@@ -2,13 +2,13 @@ use std::{fs, path::Path};
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, Generate, KeyInit},
 };
 use argon2::{
     Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use rand::RngCore;
+use rand::Rng;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -22,13 +22,12 @@ pub enum CryptoError {
 
 /// AES-256-GCM 加密：输出 = 12 字节随机 nonce + 密文。
 pub fn encrypt(master_key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    use aes_gcm::aead::AeadCore;
     let cipher = Aes256Gcm::new(master_key.into());
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let nonce = Nonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, plaintext)
         .map_err(|_| CryptoError::Encrypt)?;
-    let mut out = nonce.to_vec();
+    let mut out = nonce.as_slice().to_vec();
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
@@ -39,9 +38,10 @@ pub fn decrypt(master_key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, CryptoErro
         return Err(CryptoError::Decrypt);
     }
     let (nonce_bytes, ciphertext) = data.split_at(12);
+    let nonce = Nonce::try_from(nonce_bytes).map_err(|_| CryptoError::Decrypt)?;
     let cipher = Aes256Gcm::new(master_key.into());
     cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|_| CryptoError::Decrypt)
 }
 
@@ -67,7 +67,7 @@ pub fn load_or_create_master_key(
         return decode_hex32(&raw);
     }
     let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    rand::rng().fill_bytes(&mut key);
     fs::write(&path, hex::encode(key)).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
     #[cfg(unix)]
     {
@@ -134,9 +134,8 @@ pub async fn verify_admin_password(pool: &sqlx::SqlitePool, password: &str) -> b
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| CryptoError::Password(e.to_string()).to_string())
         .map(|h| h.to_string())
 }

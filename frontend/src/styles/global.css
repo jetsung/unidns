@@ -663,8 +663,12 @@ input::placeholder { color: var(--text-muted); }
   .sidebar nav a { padding: 7px 12px; font-size: 13px; white-space: nowrap; }
   .sidebar .spacer { display: none; }
 
-  /* 顶栏紧凑化：导航只留文字，登出贴右，折叠按钮已在移动端隐藏 */
+  /* 顶栏紧凑化：导航只留文字（短标签），登出贴右，折叠按钮已在移动端隐藏 */
   .sidebar nav a .nav-ico { display: none; }
+  .sidebar nav a .nav-full,
+  .app-shell.collapsed .sidebar nav a .nav-full { display: none; }
+  .sidebar nav a .nav-short,
+  .app-shell.collapsed .sidebar nav a .nav-short { display: inline; }
   .sidebar .side-actions { margin-left: auto; border-top: none; flex-shrink: 0; }
   .sidebar .side-actions .side-logout {
     flex: none;

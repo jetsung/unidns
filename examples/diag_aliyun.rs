@@ -2,7 +2,7 @@
 //! 用法：CRED_ENC_HEX=<hex> cargo run --example diag_aliyun
 
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use std::env;
 
@@ -33,9 +33,9 @@ async fn main() {
     let ak_secret = cred["access_key_secret"].as_str().unwrap();
 
     let nonce = hex::encode({
-        use rand::RngCore;
+        use rand::Rng;
         let mut b = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut b);
+        rand::rng().fill_bytes(&mut b);
         b
     });
     let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();

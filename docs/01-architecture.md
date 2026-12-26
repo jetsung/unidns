@@ -87,7 +87,7 @@ pub trait DnsProvider: Send + Sync {
 
 ## 前端（frontend/）
 
-Astro 5 静态站点，构建产物输出到 `frontend/dist`，由 rust-embed 在
+Astro 7 静态站点，构建产物输出到 `frontend/dist`，由 rust-embed 在
 `cargo build` 时嵌入二进制。开发时 `astro dev` 将 `/api` 代理到本地 18686，
 无需改动后端。
 

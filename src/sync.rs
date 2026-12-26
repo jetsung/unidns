@@ -178,7 +178,7 @@ async fn reconcile(
         let mut platform_ids: HashSet<String> = HashSet::new();
         for r in &records {
             platform_ids.insert(r.provider_record_id.clone());
-            sqlx::query(&record_upsert)
+            sqlx::query(sqlx::AssertSqlSafe(record_upsert.as_str()))
                 .bind(domain_db_id)
                 .bind(account_id)
                 .bind(&r.provider_record_id)

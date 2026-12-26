@@ -14,30 +14,30 @@ use crate::{
 
 use super::{ApiJson, SharedState};
 
-/// POST /api/v1/sync —— 异步启动全量同步（所有已启用账户），立即返回任务列表。
-/// 前端用返回的 run_id 轮询 GET /sync/runs/{id} 获取结果。
-pub async fn sync_now(State(state): State<SharedState>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let started = sync::start_sync_all(&state).await.map_err(|skipped| {
+/// 异步启动全量同步（所有已启用账户）—— REST 与 MCP 共享。
+pub(crate) async fn start_sync_all(state: &SharedState) -> ApiResult<Value> {
+    let started = sync::start_sync_all(state).await.map_err(|skipped| {
         if skipped.is_empty() {
             AppError::BadRequest("没有可同步的已启用账户，或所有账户均有任务在执行".into())
         } else {
             AppError::BadRequest("所有账户均有同步任务在执行，请等待完成".into())
         }
     })?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "message": "后台同步已开始",
-            "started": started,
-        })),
-    ))
+    Ok(json!({
+        "message": "后台同步已开始",
+        "started": started,
+    }))
 }
 
-/// POST /api/v1/accounts/{id}/sync —— 异步启动单账户同步，立即返回 run_id。
-pub async fn sync_one(
-    State(state): State<SharedState>,
-    Path(id): Path<i64>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+/// POST /api/v1/sync —— 异步启动全量同步（所有已启用账户），立即返回任务列表。
+/// 前端用返回的 run_id 轮询 GET /sync/runs/{id} 获取结果。
+pub async fn sync_now(State(state): State<SharedState>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let value = start_sync_all(&state).await?;
+    Ok((StatusCode::ACCEPTED, Json(value)))
+}
+
+/// 异步启动单账户同步 —— REST 与 MCP 共享。
+pub(crate) async fn start_sync_one(state: &SharedState, id: i64) -> ApiResult<Value> {
     let account = sqlx::query_as::<_, AccountRow>("SELECT * FROM accounts WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.pool)
@@ -48,24 +48,27 @@ pub async fn sync_one(
             "账户已停用，停用账户不参与同步；请先启用账户".into(),
         ));
     }
-    let run_id = sync::start_sync_account(&state, &account)
+    let run_id = sync::start_sync_account(state, &account)
         .await
         .map_err(AppError::BadRequest)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "message": "后台同步已开始",
-            "run_id": run_id,
-            "account_id": account.id,
-        })),
-    ))
+    Ok(json!({
+        "message": "后台同步已开始",
+        "run_id": run_id,
+        "account_id": account.id,
+    }))
 }
 
-/// GET /api/v1/sync/runs/{id} —— 查询单次同步任务状态（前端轮询用）。
-pub async fn get_run(
+/// POST /api/v1/accounts/{id}/sync —— 异步启动单账户同步，立即返回 run_id。
+pub async fn sync_one(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let value = start_sync_one(&state, id).await?;
+    Ok((StatusCode::ACCEPTED, Json(value)))
+}
+
+/// 查询单次同步任务状态 —— REST 与 MCP 共享。
+pub(crate) async fn query_run(state: &SharedState, id: i64) -> ApiResult<Value> {
     #[derive(sqlx::FromRow)]
     struct Run {
         id: i64,
@@ -83,7 +86,7 @@ pub async fn get_run(
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AppError::NotFound)?;
-    Ok(Json(json!({
+    Ok(json!({
         "id": r.id,
         "account_id": r.account_id,
         "status": r.status,
@@ -91,7 +94,15 @@ pub async fn get_run(
         "stats": r.stats_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
         "started_at": r.started_at,
         "finished_at": r.finished_at,
-    })))
+    }))
+}
+
+/// GET /api/v1/sync/runs/{id} —— 查询单次同步任务状态（前端轮询用）。
+pub async fn get_run(
+    State(state): State<SharedState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(query_run(&state, id).await?))
 }
 
 #[derive(Deserialize)]
@@ -100,12 +111,13 @@ pub struct RunQuery {
     pub limit: Option<i64>,
 }
 
-/// GET /api/v1/sync/runs —— 同步历史（可按账户过滤）。
-pub async fn list_runs(
-    State(state): State<SharedState>,
-    Query(q): Query<RunQuery>,
-) -> ApiResult<Json<Value>> {
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+/// 同步历史（可按账户过滤）—— REST 与 MCP 共享。
+pub(crate) async fn query_runs(
+    state: &SharedState,
+    account_id: Option<i64>,
+    limit: i64,
+) -> ApiResult<Value> {
+    let limit = limit.clamp(1, 500);
     #[derive(sqlx::FromRow)]
     struct RunWithAccount {
         id: i64,
@@ -125,8 +137,8 @@ pub async fn list_runs(
          WHERE (? IS NULL OR s.account_id = ?) \
          ORDER BY s.id DESC LIMIT ?",
     )
-    .bind(q.account_id)
-    .bind(q.account_id)
+    .bind(account_id)
+    .bind(account_id)
     .bind(limit)
     .fetch_all(&state.pool)
     .await?;
@@ -148,7 +160,17 @@ pub async fn list_runs(
             })
         })
         .collect();
-    Ok(Json(json!({"items": items})))
+    Ok(json!({"items": items}))
+}
+
+/// GET /api/v1/sync/runs —— 同步历史（可按账户过滤）。
+pub async fn list_runs(
+    State(state): State<SharedState>,
+    Query(q): Query<RunQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        query_runs(&state, q.account_id, q.limit.unwrap_or(50)).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -156,10 +178,15 @@ pub struct SyncSettingsRequest {
     pub interval_minutes: i64,
 }
 
+/// 读取同步间隔 —— REST 与 MCP 共享。
+pub(crate) async fn query_settings(state: &SharedState) -> ApiResult<Value> {
+    let interval = sync::read_interval_minutes(state).await;
+    Ok(json!({"interval_minutes": interval}))
+}
+
 /// GET /api/v1/sync/settings —— 读取同步间隔。
 pub async fn get_settings(State(state): State<SharedState>) -> ApiResult<Json<Value>> {
-    let interval = sync::read_interval_minutes(&state).await;
-    Ok(Json(json!({"interval_minutes": interval})))
+    Ok(Json(query_settings(&state).await?))
 }
 
 /// PUT /api/v1/sync/settings —— 调整同步间隔（下一个调度周期生效）。

@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::{Router, middleware};
+use axum::{Router, extract::State, middleware, response::IntoResponse};
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
 use tower_sessions::{Expiry, MemoryStore, Session, SessionManagerLayer, cookie::SameSite};
@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod auth;
 pub mod records;
 pub mod sync_api;
+pub mod tokens;
 
 /// 会话标记：值为 true 表示已登录管理员。
 pub const SESSION_ADMIN_KEY: &str = "admin";
@@ -55,6 +56,55 @@ const PUBLIC_API_PATHS: [&str; 3] = [
     "/api/v1/auth/login",
     "/api/v1/auth/setup",
 ];
+
+/// 请求扩展：MCP 认证通过的访问令牌 id（供日志关联，不含令牌明文）。
+#[derive(Clone, Copy, Debug)]
+pub struct McpTokenId(#[allow(dead_code)] pub i64);
+
+/// 解析 `Authorization: Bearer <token>`（scheme 大小写不敏感）。
+fn parse_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// MCP Bearer 令牌认证中间件：仅作用于 /mcp 路由。
+async fn require_mcp_token(
+    State(state): State<SharedState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let unauthorized = || {
+        let mut res = AppError::UnauthorizedMsg("未认证或访问令牌无效".into()).into_response();
+        res.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer realm=\"unidns\""),
+        );
+        res
+    };
+    let Some(token) = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_bearer_token)
+    else {
+        return unauthorized();
+    };
+    match crate::tokens::authenticate_token(&state.pool, token).await {
+        Ok(Some(token_id)) => {
+            req.extensions_mut().insert(McpTokenId(token_id));
+            next.run(req).await
+        }
+        Ok(None) => unauthorized(),
+        Err(e) => {
+            tracing::error!(error = %e, "MCP 访问令牌校验失败");
+            AppError::Db(e).into_response()
+        }
+    }
+}
 
 /// 会话认证中间件：应用在 /api 路由外层，可见完整请求路径；
 /// /api/v1/*（白名单除外）一律要求已登录会话。
@@ -138,7 +188,19 @@ pub fn router(state: SharedState) -> Router {
             "/sync/settings",
             axum::routing::get(sync_api::get_settings).put(sync_api::update_settings),
         )
-        .with_state(state);
+        .route(
+            "/tokens",
+            axum::routing::get(tokens::list).post(tokens::create),
+        )
+        .route("/tokens/{id}", axum::routing::delete(tokens::delete))
+        .with_state(state.clone());
+
+    let mcp = Router::new()
+        .route_service("/mcp", crate::mcp::streamable_http_service(state.clone()))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_mcp_token,
+        ));
 
     Router::new()
         .route("/", axum::routing::get(crate::frontend::index))
@@ -150,8 +212,10 @@ pub fn router(state: SharedState) -> Router {
             "/domains/detail",
             axum::routing::get(crate::frontend::domain_detail),
         )
+        .route("/tokens", axum::routing::get(crate::frontend::tokens))
         .fallback(crate::frontend::static_fallback)
         .nest("/api/v1", api)
+        .merge(mcp)
         .layer(middleware::from_fn(require_auth))
         .layer(session_layer())
         .layer(
@@ -259,4 +323,118 @@ pub(crate) async fn login_for_test(app: &axum::Router) -> String {
         .find_map(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next().map(String::from))
         .expect("setup 应返回会话 cookie")
+}
+
+#[cfg(test)]
+mod mcp_auth_tests {
+    use super::*;
+    use crate::tokens;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    fn init_body() -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1.0.0"}
+            }
+        })
+        .to_string()
+    }
+
+    async fn post_mcp(app: &axum::Router, authorization: Option<&str>) -> axum::response::Response {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1:18686")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(auth) = authorization {
+            builder = builder.header("authorization", auth);
+        }
+        let req = builder.body(Body::from(init_body())).unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn response_text(res: axum::response::Response) -> String {
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_rejects_missing_or_invalid_token() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        // 无效令牌案例：缺失、非 Bearer、空 token、未知令牌
+        let cases: [Option<&str>; 5] = [
+            None,
+            Some("Basic dXNlcjpwYXNz"),
+            Some("Bearer"),
+            Some("Bearer   "),
+            Some("Bearer unidns_0000000000000000000000000000000000000000000000000000000000000000"),
+        ];
+        for auth in cases {
+            let res = post_mcp(&app, auth).await;
+            assert_eq!(res.status(), 401, "auth={auth:?} 应返回 401");
+            let www = res
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(www, "Bearer realm=\"unidns\"", "auth={auth:?}");
+            assert!(res.headers().get("mcp-session-id").is_none());
+            let body = response_text(res).await;
+            let json: Value = serde_json::from_str(&body).expect("401 应为统一错误 JSON");
+            assert_eq!(json["error"]["code"], "unauthorized");
+            assert_eq!(json["error"]["message"], "未认证或访问令牌无效");
+            assert!(
+                !body.contains("jsonrpc"),
+                "认证失败不应进入 MCP service: {body}"
+            );
+            assert!(!body.contains("unidns_0000"), "响应不应回显令牌: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_accepts_valid_token_and_updates_last_used() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (row, token) = tokens::create_token(&state.pool, "测试客户端")
+            .await
+            .unwrap();
+
+        // 有效令牌放行（scheme 大小写不敏感），响应不含令牌明文
+        let auth = format!("bearer {token}");
+        let res = post_mcp(&app, Some(&auth)).await;
+        assert_eq!(res.status(), 200);
+        assert!(res.headers().get("mcp-session-id").is_some());
+        let body = response_text(res).await;
+        assert!(
+            body.contains("2025-11-25"),
+            "initialize 应返回协商版本: {body}"
+        );
+        assert!(!body.contains(&token), "响应不应包含令牌明文");
+
+        // 认证成功更新 last_used_at
+        let last_used: Option<String> =
+            sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = ?")
+                .bind(row.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(last_used.is_some(), "认证成功应更新 last_used_at");
+
+        // 撤销后立即失效
+        assert!(tokens::revoke_token(&state.pool, row.id).await.unwrap());
+        let res = post_mcp(&app, Some(&format!("Bearer {token}"))).await;
+        assert_eq!(res.status(), 401);
+        assert!(res.headers().get("www-authenticate").is_some());
+    }
 }

@@ -46,7 +46,8 @@ UniDNS 是多平台 DNS 记录统一管理系统（自托管，Web 控制台形�
                         └───────────── SQLite（WAL 模式）<────────────┘
 ```
 
-- **Web 层**：HTTP 路由与会话鉴权，按 auth / accounts / records / sync 分组。
+- **Web 层**：HTTP 路由与会话鉴权，按 auth / accounts / records / sync / tokens 分组。
+- **MCP 服务**：Web 内置 Streamable HTTP MCP 端点 `/mcp`（Bearer 访问令牌认证）。
 - **同步引擎**：账户级并发调度、平台限流退避、同步运行记录。
 - **平台适配器**：统一的提供商接口 + 七个实现 + 按平台类型构造的工厂。
 - **存储**：SQLite，WAL 模式 + 外键约束 + 忙等待；启动时执行迁移。
@@ -58,11 +59,12 @@ UniDNS 是多平台 DNS 记录统一管理系统（自托管，Web 控制台形�
 | 入口 | 加载配置、初始化主密钥与数据库连接池、启动 HTTP 服务 |
 | 配置 | 默认值 ← 配置文件 ← 环境变量 三级覆盖加载 |
 | 加密 | 凭据 AES-256-GCM 加解密、主密钥管理、管理员口令 Argon2id 哈希 |
-| 数据库 | 连接池与迁移（五张表，见 §6） |
+| 数据库 | 连接池与迁移（六张表，见 §6） |
 | 数据行结构 | Account / Domain / Record / SyncRun 等数据模型 |
 | 平台适配器 | 统一提供商接口 + 七实现 + 工厂 |
 | 同步引擎 | 账户并发、限流退避、运行记录、定时调度 |
 | Web 层 | REST API 路由 + 会话鉴权 + 统一错误（含跨域名批量记录操作） |
+| MCP 服务 | 内置 Streamable HTTP `/mcp` 端点、Bearer 访问令牌认证与工具集 |
 | 静态前端 | Astro 构建产物在编译期嵌入（含品牌图标、Web App Manifest 与 Service Worker）；开发时代理 `/api` 到后端 |
 | 错误 | 统一错误类型：到 HTTP 状态码与 `{"error":{code,message}}` 的映射 |
 
@@ -131,6 +133,12 @@ UniDNS 是多平台 DNS 记录统一管理系统（自托管，Web 控制台形�
   （`credentials_enc`），密钥与密文同机保存；同时保存打码展示串
   （`credentials_mask`，如 `****9999`）。任何账户查询接口与界面 **不得**
   返回完整凭据明文。
+- **访问令牌**：MCP 等外部客户端使用持久化访问令牌（`Authorization: Bearer
+  <token>`）认证。令牌格式为 `unidns_` + 64 位小写 hex（32 字节 CSPRNG），
+  数据库仅保存 SHA-256 哈希与掩码（`unidns_****` + 末 4 位），不保存明文；
+  明文仅在创建响应中返回一次。令牌可由管理员在控制台或管理 API 创建/撤销
+  （物理删除即立即失效），不设过期时间；认证成功更新最近使用时间。令牌管理
+  接口受会话保护；令牌明文不得出现在日志、列表响应或错误信息中。
 
 ## 5. 平台适配器规范
 
@@ -266,6 +274,17 @@ SQLite（WAL 模式、外键开启、忙等待）。五张表，语义如下（�
 
 **settings（KV 配置）**：`key TEXT PRIMARY KEY, value TEXT NOT NULL`。
 存放管理员口令哈希、运行期同步设置（间隔）、域名级同步开关等。
+
+**api_tokens（访问令牌）**
+
+| 列 | 类型 | 约束/说明 |
+|---|---|---|
+| id | INTEGER | 主键自增 |
+| name | TEXT | 非空，令牌名称（≤100 字符） |
+| token_hash | TEXT | 非空唯一，令牌 SHA-256 哈希（小写 hex） |
+| token_mask | TEXT | 非空，掩码展示串（`unidns_****` + 末 4 位） |
+| created_at | TEXT | 非空 |
+| last_used_at | TEXT | 可空，最近认证成功时间 |
 
 索引：`domains(account_id)`、`records(domain_id)`、`records(account_id)`、
 `sync_runs(account_id)`。
@@ -550,6 +569,14 @@ SQLite（WAL 模式、外键开启、忙等待）。五张表，语义如下（�
 | GET | `/sync/settings` | 读取同步设置 `{interval_minutes}` |
 | PUT | `/sync/settings` | 更新同步设置；间隔为 0（停用）或 ≥30，负数与 1–29 拒绝（400），返回 204 |
 
+**访问令牌 `/tokens`**：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/tokens?page=&page_size=` | 令牌分页列表（仅掩码，按 id 倒序，不含明文与哈希） |
+| POST | `/tokens` | 创建令牌，201 返回一次性明文 `token`；名称为空或超 100 字符返回 400 |
+| DELETE | `/tokens/{id}` | 撤销令牌（物理删除，立即失效），204 或 404 |
+
 ### 10.4 OpenAPI 契约
 
 - 必须提供机器可读的 OpenAPI 3.0 文档（`docs/openapi.yaml`），覆盖 `/api/v1`
@@ -559,6 +586,32 @@ SQLite（WAL 模式、外键开启、忙等待）。五张表，语义如下（�
 - 文档需描述会话 Cookie 鉴权方案、统一错误响应体及错误码 → 状态码映射、
   分页参数与 `{total,page,page_size,items}` 响应结构，以及账户、域名、解析
   记录、批量记录操作、同步运行、同步设置等可复用 schema（`$ref` 引用）。
+
+### 10.5 MCP 服务规范
+
+- **端点**：Web 服务内置 MCP 服务端，挂载于根路径 `/mcp`（不在 `/api/v1`
+  前缀下，与 Web/API 共用监听地址）；传输形态为 Streamable HTTP（POST JSON-RPC、
+  GET SSE、DELETE 结束会话），不提供 stdio 传输或独立子命令。
+- **认证**：要求 `Authorization: Bearer <token>`（访问令牌，见 §4/§6）；缺失、
+  格式错误、未知或已撤销令牌返回 HTTP 401、响应头
+  `WWW-Authenticate: Bearer realm="unidns"` 与统一错误体（错误码
+  `unauthorized`），且不进入 MCP 服务。认证成功更新令牌 `last_used_at`。
+- **协议版本**：仅支持 2025-era 经典协议（`initialize` 握手），支持
+  `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`；客户端请求
+  `2026-07-28` 等更高版本时协商降级为 `2025-11-25`。不启用 2026-07-28 无会话
+  协议：`server/discover` 返回 JSON-RPC 错误 `-32601`。
+- **会话**：`initialize` 成功响应头返回 `Mcp-Session-Id`，后续请求需携带该头
+  与 `MCP-Protocol-Version`；会话存内存（不持久化），服务重启后客户端需重新
+  `initialize`；未知或已结束会话返回 404；`DELETE /mcp` 结束会话。
+- **方法**：支持 `initialize`、`notifications/initialized`、`ping`、
+  `tools/list`、`tools/call`；不实现 resources/prompts/completions/sampling/
+  elicitation/logging。未知方法返回 `-32601`，未知工具返回 `-32602`。
+- **工具约定**：工具定义包含中文描述、`inputSchema`（JSON Schema）与注解
+  （`readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`）；
+  成功结果以 text 内容块返回 JSON；业务失败（参数校验、404、平台错误等）返回
+  `isError: true` 的工具结果。工具范围限定为查询、解析记录写操作（含域名备注与
+  批量操作）与同步触发，不暴露账户凭据写入/验证、同步设置修改、令牌管理等能力；
+  工具实现复用 REST 业务规则与回写逻辑。
 
 ## 11. Web 控制台规范
 
@@ -718,7 +771,7 @@ HTTPS——Service Worker 仅在 HTTPS 或 localhost 下可用，HTTP 访问时�
 参考实现技术栈，仅供对照，不构成重实现约束：
 
 - 后端 Rust（axum + tokio + rusqlite 连接池 + reqwest + rustls）；
-  前端 Astro 5 静态站点，经 rust-embed 编译期嵌入。
+  前端 Astro 7 静态站点，经 rust-embed 编译期嵌入。
 - 口令哈希 Argon2id；凭据加密 AES-256-GCM；主密钥 32 字节。
 - 同步引擎基于 tokio 任务 + Semaphore(3)；限流退避重试一次。
 - 版本号来自构建期包管理器元数据（等价于 `CARGO_PKG_VERSION`）。

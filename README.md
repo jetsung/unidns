@@ -4,6 +4,7 @@
 
 - **单二进制交付**：Web 界面嵌入可执行文件，运行只需一个数据目录（SQLite + 密钥文件）
 - **API-first**：界面与外部系统共用同一套 REST API（`/api/v1`）
+- **MCP 服务**：内置 Streamable HTTP MCP 端点（`/mcp`），AI 客户端可用访问令牌接入查询与记录操作
 - **平台为准对账**：手动/定时同步会把平台侧的最新状态拉回本地，自动清理孤儿数据
 - **凭据加密存储**：平台密钥以 AES-256-GCM 加密落库，界面与 API 只显示脱敏掩码
 
@@ -179,6 +180,9 @@ GET    /api/v1/domains/{id}                         域名详情
 GET/POST /api/v1/domains/{id}/records               记录查询（type/keyword/status + 分页）/ 创建
 PATCH/DELETE /api/v1/records/{id}                   修改 / 删除
 POST   /api/v1/records/{id}/status                  启用/停用
+GET/POST        /api/v1/tokens                      访问令牌列表 / 创建（明文仅返回一次）
+DELETE /api/v1/tokens/{id}                          撤销访问令牌
+POST   /mcp                                         MCP 服务（Streamable HTTP，Bearer 令牌认证）
 ```
 
 创建记录示例：
@@ -188,6 +192,107 @@ curl -X POST http://127.0.0.1:18686/api/v1/domains/1/records \
   -H 'Content-Type: application/json' -b cookie.txt \
   -d '{"host":"www","rtype":"A","value":"203.0.113.10","ttl":600}'
 ```
+
+## MCP 接入
+
+内置 MCP（Model Context Protocol）服务端挂载于 `http://<监听地址>/mcp`，传输形态为
+Streamable HTTP（仅 2025-era 经典协议：`initialize` 握手，支持 `2024-11-05` 至
+`2025-11-25`）。工具范围：账户/域名/记录/同步查询、记录与域名备注写操作（实时回写
+平台）、全量/单账户同步触发；不暴露账户凭据写入、连通性验证、同步设置修改与访问
+令牌管理等管理能力。
+
+1. 创建访问令牌（明文仅创建时显示一次，请妥善保存）：
+
+   - 控制台：登录后进入「访问令牌」页面创建；
+   - 或调用 API：
+
+   ```bash
+   curl -b cookie.txt -X POST http://127.0.0.1:18686/api/v1/tokens \
+     -H 'Content-Type: application/json' \
+     -d '{"name": "MCP 客户端"}'
+   # 响应中的 "token" 即 Bearer 令牌（形如 unidns_<64位hex>）
+   ```
+
+2. 在支持 Streamable HTTP 的 MCP 客户端中配置。不同客户端的顶层字段名（`mcpServers`
+   或 `servers`）与令牌占位符语法不同，核心都是 URL 与 `Authorization` 请求头；
+   unidns 只提供 HTTP 端点，没有 `stdio` 入口，因此不需要 `command`/`args`/`env`。
+
+   `mcpServers` 格式（Claude Desktop、Cursor 等）：
+
+   ```json
+   {
+     "mcpServers": {
+       "unidns": {
+         "type": "http",
+         "url": "http://127.0.0.1:18686/mcp",
+         "headers": {
+           "Authorization": "Bearer unidns_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+         }
+       }
+     }
+   }
+   ```
+
+   `servers` 格式（VS Code `.vscode/mcp.json` 等），可用 `${input:...}` 在启动时
+   交互输入令牌，避免明文写入配置文件：
+
+   ```json
+   {
+     "servers": {
+       "unidns": {
+         "type": "http",
+         "url": "http://127.0.0.1:18686/mcp",
+         "headers": {
+           "Authorization": "Bearer ${input:unidns-token}"
+         }
+       }
+     },
+     "inputs": [
+       {
+         "type": "promptString",
+         "id": "unidns-token",
+         "description": "unidns 访问令牌（unidns_...）",
+         "password": true
+       }
+     ]
+   }
+   ```
+
+   使用 MCP Inspector 调试：
+
+   ```bash
+   npx @modelcontextprotocol/inspector
+   # Transport 选择 Streamable HTTP
+   # URL 填 http://127.0.0.1:18686/mcp
+   # 在请求头中添加 Authorization: Bearer unidns_...
+   ```
+
+3. 用 curl 手工验证握手与工具调用：
+
+   ```bash
+   TOKEN='unidns_...'
+   # 初始化并记录响应头中的 Mcp-Session-Id
+   curl -i -X POST http://127.0.0.1:18686/mcp \
+     -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' \
+     -H 'Accept: application/json, text/event-stream' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
+
+   # 后续请求携带会话头与协议版本头
+   SID='<initialize 响应头中的 Mcp-Session-Id>'
+   curl -s -X POST http://127.0.0.1:18686/mcp \
+     -H "Authorization: Bearer $TOKEN" \
+     -H "Mcp-Session-Id: $SID" \
+     -H 'MCP-Protocol-Version: 2025-11-25' \
+     -H 'Content-Type: application/json' \
+     -H 'Accept: application/json, text/event-stream' \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+   ```
+
+缺失或无效令牌返回 HTTP 401（`WWW-Authenticate: Bearer realm="unidns"`）。
+完整方法、工具清单与错误约定见 [docs/05-api.md](docs/05-api.md)；更多客户端配置
+格式（Cline、Windsurf、Zed、OpenCode、Gemini CLI、Codex 等）见
+[docs/07-mcp.md](docs/07-mcp.md)。
 
 ## 平台能力差异
 
@@ -210,7 +315,7 @@ cargo clippy --all-targets -- -D warnings         # 静态检查
 cargo run --example demo_server                   # 带 mock 平台的演示服务
 ```
 
-### 前端开发（frontend/，Astro 5）
+### 前端开发（frontend/，Astro 7）
 
 ```bash
 cd frontend
@@ -220,7 +325,7 @@ pnpm build      # 产物输出到 frontend/dist，由 rust-embed 嵌入二进制
 ```
 
 界面为手写 CSS 设计系统（深色侧边栏 + 浅色内容区），多页静态路由：
-`/setup`（首启引导）、`/login`、`/accounts`（平台账户）、`/domains`（域名列表）、`/domains/detail?id=`（解析记录管理）。
+`/setup`（首启引导）、`/login`、`/accounts`（平台账户）、`/domains`（域名列表）、`/domains/detail?id=`（解析记录管理）、`/tokens`（访问令牌）。
 不依赖任何 CDN 资源；改前端后需 `pnpm build && cargo build` 重新嵌入。
 
 真实凭据集成测试（默认跳过，凭据经环境变量注入、绝不入库）：

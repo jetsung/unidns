@@ -206,11 +206,14 @@ pub struct DomainQuery {
     pub page_size: Option<i64>,
 }
 
-/// GET /api/v1/domains —— 域名统一视图（平台/账户标注 + 记录数）。
-pub async fn list_domains(
-    State(state): State<SharedState>,
-    Query(q): Query<DomainQuery>,
-) -> ApiResult<Json<Value>> {
+/// 域名统一视图（平台/账户标注 + 记录数）—— REST 与 MCP 共享。
+pub(crate) async fn query_domains(
+    state: &SharedState,
+    keyword: Option<&str>,
+    provider: Option<&str>,
+    page: i64,
+    page_size: i64,
+) -> ApiResult<Value> {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: i64,
@@ -223,34 +226,34 @@ pub async fn list_domains(
         provider_type: String,
         record_count: i64,
     }
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 200);
     let offset = (page - 1) * page_size;
 
     let where_clause = "(? IS NULL OR d.name LIKE '%' || ? || '%') \
                         AND (? IS NULL OR a.provider_type = ?)";
-    let total: i64 = sqlx::query_scalar(&format!(
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM domains d JOIN accounts a ON a.id = d.account_id WHERE {where_clause}"
-    ))
-    .bind(&q.keyword)
-    .bind(&q.keyword)
-    .bind(&q.provider)
-    .bind(&q.provider)
+    )))
+    .bind(keyword)
+    .bind(keyword)
+    .bind(provider)
+    .bind(provider)
     .fetch_one(&state.pool)
     .await?;
 
-    let rows = sqlx::query_as::<_, Row>(&format!(
+    let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT d.id, d.account_id, d.name, d.status, d.synced_at, d.remark, \
                 a.name AS account_name, a.provider_type, \
                 (SELECT COUNT(*) FROM records r WHERE r.domain_id = d.id) AS record_count \
          FROM domains d JOIN accounts a ON a.id = d.account_id \
          WHERE {where_clause} \
          ORDER BY d.name LIMIT ? OFFSET ?"
-    ))
-    .bind(&q.keyword)
-    .bind(&q.keyword)
-    .bind(&q.provider)
-    .bind(&q.provider)
+    )))
+    .bind(keyword)
+    .bind(keyword)
+    .bind(provider)
+    .bind(provider)
     .bind(page_size)
     .bind(offset)
     .fetch_all(&state.pool)
@@ -271,18 +274,30 @@ pub async fn list_domains(
             })
         })
         .collect();
+    Ok(json!({"total": total, "page": page, "page_size": page_size, "items": items}))
+}
+
+/// GET /api/v1/domains —— 域名统一视图（平台/账户标注 + 记录数）。
+pub async fn list_domains(
+    State(state): State<SharedState>,
+    Query(q): Query<DomainQuery>,
+) -> ApiResult<Json<Value>> {
     Ok(Json(
-        json!({"total": total, "page": page, "page_size": page_size, "items": items}),
+        query_domains(
+            &state,
+            q.keyword.as_deref(),
+            q.provider.as_deref(),
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(10),
+        )
+        .await?,
     ))
 }
 
-/// GET /api/v1/domains/{id}
-pub async fn get_domain(
-    State(state): State<SharedState>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let (domain, account) = load_domain(&state, id).await?;
-    Ok(Json(json!({
+/// 域名详情 —— REST 与 MCP 共享。
+pub(crate) async fn query_domain(state: &SharedState, id: i64) -> ApiResult<Value> {
+    let (domain, account) = load_domain(state, id).await?;
+    Ok(json!({
         "id": domain.id,
         "name": domain.name,
         "status": domain.status,
@@ -292,30 +307,38 @@ pub async fn get_domain(
         "account_name": account.name,
         "provider_type": account.provider_type,
         "provider_name": account.provider_type().map(|p| p.display_name()).unwrap_or("未知"),
-    })))
+    }))
 }
 
-/// PATCH /api/v1/domains/{id} —— 更新域名备注：先回写上游平台，再存本地。
-/// DNSPod 与阿里云支持域名备注（空字符串清除上游备注）；CloudFlare/EdgeOne 域名无备注概念，仅本地保存。
-/// 上游回写失败（非 Unsupported）则不写本地，保证本地与上游一致。
+/// GET /api/v1/domains/{id}
+pub async fn get_domain(
+    State(state): State<SharedState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(query_domain(&state, id).await?))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateDomainRemark {
     pub remark: String,
 }
 
-pub async fn update_domain(
-    State(state): State<SharedState>,
-    Path(id): Path<i64>,
-    ApiJson(body): ApiJson<UpdateDomainRemark>,
-) -> ApiResult<Json<Value>> {
-    let (domain, account) = load_domain(&state, id).await?;
-    if body.remark.chars().count() > 500 {
+/// 更新域名备注：先回写上游平台，再存本地 —— REST 与 MCP 共享。
+/// DNSPod 与阿里云支持域名备注（空字符串清除上游备注）；CloudFlare/EdgeOne 域名无备注概念，仅本地保存。
+/// 上游回写失败（非 Unsupported）则不写本地，保证本地与上游一致。
+pub(crate) async fn set_domain_remark(
+    state: &SharedState,
+    id: i64,
+    remark: &str,
+) -> ApiResult<Value> {
+    let (domain, account) = load_domain(state, id).await?;
+    if remark.chars().count() > 500 {
         return Err(crate::error::AppError::BadRequest(
             "备注长度不能超过 500 字符".into(),
         ));
     }
-    let provider = crate::sync::build_provider_for_account(&state, &account)?;
-    match provider.set_domain_remark(&domain.name, &body.remark).await {
+    let provider = crate::sync::build_provider_for_account(state, &account)?;
+    match provider.set_domain_remark(&domain.name, remark).await {
         Ok(_) => {}
         Err(crate::providers::ProviderError::Unsupported(_)) => {
             // 平台无域名备注能力，仅本地保存
@@ -323,11 +346,20 @@ pub async fn update_domain(
         Err(e) => return Err(e.into()),
     }
     sqlx::query("UPDATE domains SET remark = ? WHERE id = ?")
-        .bind(&body.remark)
+        .bind(remark)
         .bind(id)
         .execute(&state.pool)
         .await?;
-    Ok(Json(json!({ "id": id, "remark": body.remark })))
+    Ok(json!({ "id": id, "remark": remark }))
+}
+
+/// PATCH /api/v1/domains/{id} —— 更新域名备注。
+pub async fn update_domain(
+    State(state): State<SharedState>,
+    Path(id): Path<i64>,
+    ApiJson(body): ApiJson<UpdateDomainRemark>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(set_domain_remark(&state, id, &body.remark).await?))
 }
 
 #[derive(Deserialize)]
@@ -341,57 +373,106 @@ pub struct RecordQuery {
     pub page_size: Option<i64>,
 }
 
+/// 域名下记录（类型/关键字/状态过滤 + 分页）—— REST 与 MCP 共享。
+pub(crate) async fn query_records(
+    state: &SharedState,
+    domain_id: i64,
+    rtype: Option<&str>,
+    keyword: Option<&str>,
+    status: Option<&str>,
+    page: i64,
+    page_size: i64,
+) -> ApiResult<Value> {
+    let (domain, account) = load_domain(state, domain_id).await?;
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 200);
+    let offset = (page - 1) * page_size;
+
+    let where_clause = "(? IS NULL OR rtype = ?) AND (? IS NULL OR host LIKE '%' || ? || '%') \
+                        AND (? IS NULL OR status = ?)";
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM records WHERE domain_id = ? AND {where_clause}"
+    )))
+    .bind(domain_id)
+    .bind(rtype)
+    .bind(rtype)
+    .bind(keyword)
+    .bind(keyword)
+    .bind(status)
+    .bind(status)
+    .fetch_one(&state.pool)
+    .await?;
+
+    let records = sqlx::query_as::<_, RecordRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM records WHERE domain_id = ? AND {where_clause} \
+             ORDER BY host, id LIMIT ? OFFSET ?"
+    )))
+    .bind(domain_id)
+    .bind(rtype)
+    .bind(rtype)
+    .bind(keyword)
+    .bind(keyword)
+    .bind(status)
+    .bind(status)
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(json!({
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": records.iter().map(|r| record_json(r, &domain, &account)).collect::<Vec<_>>(),
+    }))
+}
+
 /// GET /api/v1/domains/{id}/records —— 域名下记录（类型/关键字/状态过滤 + 分页）。
 pub async fn list_records(
     State(state): State<SharedState>,
     Path(domain_id): Path<i64>,
     Query(q): Query<RecordQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (domain, account) = load_domain(&state, domain_id).await?;
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
-    let offset = (page - 1) * page_size;
-
-    let where_clause = "(? IS NULL OR rtype = ?) AND (? IS NULL OR host LIKE '%' || ? || '%') \
-                        AND (? IS NULL OR status = ?)";
-    let total: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM records WHERE domain_id = ? AND {where_clause}"
+    Ok(Json(
+        query_records(
+            &state,
+            domain_id,
+            q.rtype.as_deref(),
+            q.keyword.as_deref(),
+            q.status.as_deref(),
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(10),
+        )
+        .await?,
     ))
-    .bind(domain_id)
-    .bind(&q.rtype)
-    .bind(&q.rtype)
-    .bind(&q.keyword)
-    .bind(&q.keyword)
-    .bind(&q.status)
-    .bind(&q.status)
-    .fetch_one(&state.pool)
-    .await?;
-
-    let records = sqlx::query_as::<_, RecordRow>(&format!(
-        "SELECT * FROM records WHERE domain_id = ? AND {where_clause} \
-             ORDER BY host, id LIMIT ? OFFSET ?"
-    ))
-    .bind(domain_id)
-    .bind(&q.rtype)
-    .bind(&q.rtype)
-    .bind(&q.keyword)
-    .bind(&q.keyword)
-    .bind(&q.status)
-    .bind(&q.status)
-    .bind(page_size)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
-
-    Ok(Json(json!({
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "items": records.iter().map(|r| record_json(r, &domain, &account)).collect::<Vec<_>>(),
-    })))
 }
 
 // ---------- 写操作 ----------
+
+/// 创建记录并实时回写平台 —— REST 与 MCP 共享；返回 `{id, provider_record_id}`。
+pub(crate) async fn create_record_in(
+    state: &SharedState,
+    domain_id: i64,
+    input: &RecordInput,
+) -> ApiResult<Value> {
+    validate_record_input(input)?;
+    let (domain, account) = load_domain(state, domain_id).await?;
+    if !account.enabled() {
+        return Err(AppError::BadRequest(
+            "所属账户已停用，无法操作解析记录".into(),
+        ));
+    }
+    check_volcengine_remark(account.provider_type(), input.remark.as_deref())?;
+    let provider = build_provider_for_account(state, &account)?;
+    let mut created = provider.create_record(&zone_of(&domain), input).await?;
+    if !provider.supports_record_remark() {
+        // 上游无记录备注字段：备注仅本地保存，以提交值为准
+        created.remark = input.remark.clone();
+    }
+    let record_id = insert_local_record(state, &domain, &created).await?;
+    tracing::info!(record_id, domain = %domain.name, account_id = account.id, "创建解析记录并回写平台");
+    Ok(json!({"id": record_id, "provider_record_id": created.provider_record_id}))
+}
 
 /// POST /api/v1/domains/{id}/records —— 创建记录并实时回写平台。
 pub async fn create_record(
@@ -399,26 +480,8 @@ pub async fn create_record(
     Path(domain_id): Path<i64>,
     ApiJson(input): ApiJson<RecordInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    validate_record_input(&input)?;
-    let (domain, account) = load_domain(&state, domain_id).await?;
-    if !account.enabled() {
-        return Err(AppError::BadRequest(
-            "所属账户已停用，无法操作解析记录".into(),
-        ));
-    }
-    check_volcengine_remark(account.provider_type(), input.remark.as_deref())?;
-    let provider = build_provider_for_account(&state, &account)?;
-    let mut created = provider.create_record(&zone_of(&domain), &input).await?;
-    if !provider.supports_record_remark() {
-        // 上游无记录备注字段：备注仅本地保存，以提交值为准
-        created.remark = input.remark.clone();
-    }
-    let record_id = insert_local_record(&state, &domain, &created).await?;
-    tracing::info!(record_id, domain = %domain.name, account_id = account.id, "创建解析记录并回写平台");
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"id": record_id, "provider_record_id": created.provider_record_id})),
-    ))
+    let value = create_record_in(&state, domain_id, &input).await?;
+    Ok((StatusCode::CREATED, Json(value)))
 }
 
 #[derive(Deserialize, Default)]
@@ -434,12 +497,12 @@ pub struct RecordUpdate {
     pub priority: Option<i64>,
 }
 
-/// PATCH /api/v1/records/{id} —— 修改记录并回写平台。
-pub async fn update_record(
-    State(state): State<SharedState>,
-    Path(id): Path<i64>,
-    ApiJson(update): ApiJson<RecordUpdate>,
-) -> ApiResult<StatusCode> {
+/// 修改记录并回写平台（至少提供一个要修改的字段）—— REST 与 MCP 共享。
+pub(crate) async fn update_record_by_id(
+    state: &SharedState,
+    id: i64,
+    update: RecordUpdate,
+) -> ApiResult<()> {
     if update.host.is_none()
         && update.rtype.is_none()
         && update.value.is_none()
@@ -452,7 +515,16 @@ pub async fn update_record(
     {
         return Err(AppError::BadRequest("至少提供一个要修改的字段".into()));
     }
-    do_update_record(&state, id, update).await?;
+    do_update_record(state, id, update).await
+}
+
+/// PATCH /api/v1/records/{id} —— 修改记录并回写平台。
+pub async fn update_record(
+    State(state): State<SharedState>,
+    Path(id): Path<i64>,
+    ApiJson(update): ApiJson<RecordUpdate>,
+) -> ApiResult<StatusCode> {
+    update_record_by_id(&state, id, update).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -530,48 +602,51 @@ pub struct StatusRequest {
     pub enabled: bool,
 }
 
+/// 启用/停用记录（回写平台）—— REST 与 MCP 共享。
+pub(crate) async fn set_record_status_by_id(
+    state: &SharedState,
+    id: i64,
+    enabled: bool,
+) -> ApiResult<()> {
+    let (record, domain, account) = load_record(state, id).await?;
+    if !account.enabled() {
+        return Err(AppError::BadRequest(
+            "所属账户已停用，无法操作解析记录".into(),
+        ));
+    }
+    let provider = build_provider_for_account(state, &account)?;
+    provider
+        .set_record_status(&zone_of(&domain), &record.provider_record_id, enabled)
+        .await?;
+    // 平台侧已生效后更新本地；NotFound/Unsupported 由 ProviderError 映射向上返回
+    sqlx::query("UPDATE records SET status = ?, pending_sync = 0 WHERE id = ?")
+        .bind(if enabled { "enabled" } else { "disabled" })
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    tracing::info!(record_id = id, enabled, "解析记录启停已回写平台");
+    Ok(())
+}
+
 /// POST /api/v1/records/{id}/status —— 启用/停用记录。
 pub async fn set_status(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
     ApiJson(req): ApiJson<StatusRequest>,
 ) -> ApiResult<StatusCode> {
-    let (record, domain, account) = load_record(&state, id).await?;
-    if !account.enabled() {
-        return Err(AppError::BadRequest(
-            "所属账户已停用，无法操作解析记录".into(),
-        ));
-    }
-    let provider = build_provider_for_account(&state, &account)?;
-    provider
-        .set_record_status(&zone_of(&domain), &record.provider_record_id, req.enabled)
-        .await?;
-    // 平台侧已生效后更新本地；NotFound/Unsupported 由 ProviderError 映射向上返回
-    sqlx::query("UPDATE records SET status = ?, pending_sync = 0 WHERE id = ?")
-        .bind(if req.enabled { "enabled" } else { "disabled" })
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
-    tracing::info!(
-        record_id = id,
-        enabled = req.enabled,
-        "解析记录启停已回写平台"
-    );
+    set_record_status_by_id(&state, id, req.enabled).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// DELETE /api/v1/records/{id} —— 删除记录并回写平台；平台侧已不存在时按幂等成功处理。
-pub async fn delete_record(
-    State(state): State<SharedState>,
-    Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
-    let (record, domain, account) = load_record(&state, id).await?;
+/// 删除记录并回写平台（平台侧已不存在时按幂等成功处理）—— REST 与 MCP 共享。
+pub(crate) async fn delete_record_by_id(state: &SharedState, id: i64) -> ApiResult<()> {
+    let (record, domain, account) = load_record(state, id).await?;
     if !account.enabled() {
         return Err(AppError::BadRequest(
             "所属账户已停用，无法操作解析记录".into(),
         ));
     }
-    let provider = build_provider_for_account(&state, &account)?;
+    let provider = build_provider_for_account(state, &account)?;
     match provider
         .delete_record(&zone_of(&domain), &record.provider_record_id)
         .await
@@ -582,10 +657,19 @@ pub async fn delete_record(
                 .execute(&state.pool)
                 .await?;
             tracing::info!(record_id = id, "删除解析记录并回写平台");
-            Ok(StatusCode::NO_CONTENT)
+            Ok(())
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// DELETE /api/v1/records/{id} —— 删除记录并回写平台；平台侧已不存在时按幂等成功处理。
+pub async fn delete_record(
+    State(state): State<SharedState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    delete_record_by_id(&state, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- 批量操作 ----------
@@ -662,11 +746,8 @@ fn bulk_replace_result(
     })
 }
 
-/// POST /api/v1/records/batch —— 跨域名批量解析记录操作（增/删/改/替换/查）。
-pub async fn bulk_records(
-    State(state): State<SharedState>,
-    ApiJson(req): ApiJson<BulkRecordRequest>,
-) -> ApiResult<Json<Value>> {
+/// 跨域名批量解析记录操作（增/删/改/替换/查）—— REST 与 MCP 共享。
+pub(crate) async fn bulk_apply(state: &SharedState, req: &BulkRecordRequest) -> ApiResult<Value> {
     // 请求级校验：任一非法即整体拒绝，不执行任何域名操作
     if req.domain_ids.is_empty() {
         return Err(AppError::BadRequest("domain_ids 不能为空".into()));
@@ -728,7 +809,7 @@ pub async fn bulk_records(
 
     let mut results = Vec::with_capacity(req.domain_ids.len());
     for domain_id in &req.domain_ids {
-        let result = bulk_apply_to_domain(&state, &req, rtype, on_conflict, *domain_id).await;
+        let result = bulk_apply_to_domain(state, req, rtype, on_conflict, *domain_id).await;
         match result {
             Ok(v) => results.push(v),
             // 域名级硬错误（加载失败等）：记录失败，继续处理其余域名
@@ -755,9 +836,15 @@ pub async fn bulk_records(
         "partial": count("partial"),
         "failed": count("failed"),
     });
-    Ok(Json(
-        json!({"op": req.op, "summary": summary, "results": results}),
-    ))
+    Ok(json!({"op": req.op, "summary": summary, "results": results}))
+}
+
+/// POST /api/v1/records/batch —— 跨域名批量解析记录操作（增/删/改/替换/查）。
+pub async fn bulk_records(
+    State(state): State<SharedState>,
+    ApiJson(req): ApiJson<BulkRecordRequest>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(bulk_apply(&state, &req).await?))
 }
 
 /// 对单个域名执行批量操作；Err 仅表示该域名无法处理（如域名不存在）。

@@ -1,0 +1,142 @@
+---
+import AppLayout from '../components/AppLayout.astro';
+---
+
+<AppLayout title="访问令牌" active="tokens">
+  <script>
+    import { api, esc, fmtTime, toast, confirmToast, modalFrame, requireAuth, busy, pager, bindPager, copyText } from '../lib/app.js';
+
+    // 软导航：模块只执行一次，页面初始化由 astro:page-load 驱动（按 data-page 守卫）
+    document.addEventListener('astro:page-load', () => {
+      if (document.getElementById('app-shell')?.dataset.page !== 'tokens') return;
+      init();
+    });
+
+    let app;
+    const state = { page: 1, page_size: 10 };
+    async function init() {
+      await requireAuth();
+      app = document.getElementById('app');
+      await render();
+    }
+
+    async function render() {
+      const { total, page, page_size, items } = await api(`/api/v1/tokens?page=${state.page}&page_size=${state.page_size}`);
+      // 当前页超出新总页数（如撤销后）则回第一页
+      if (state.page > 1 && page > Math.max(1, Math.ceil(total / page_size))) {
+        state.page = 1;
+        return render();
+      }
+
+      const rows = items.map((t) => `
+                <tr>
+                  <td data-label="名称"><b>${esc(t.name)}</b></td>
+                  <td class="mono muted" data-label="令牌">${esc(t.token_mask)}</td>
+                  <td class="muted" data-label="创建时间">${esc(fmtTime(t.created_at))}</td>
+                  <td class="muted" data-label="最近使用">${esc(fmtTime(t.last_used_at))}</td>
+                  <td class="actions" style="text-align:right">
+                    <button class="btn small danger" data-act="revoke" data-id="${t.id}" data-name="${esc(t.name)}">撤销</button>
+                  </td>
+                </tr>`).join('');
+
+      const tableHtml = items.length === 0
+        ? `<div class="empty"><div class="icon">🔑</div><div class="title">还没有访问令牌</div><div>点击右上角「创建令牌」生成令牌，用于 MCP 客户端或外部 API 认证</div></div>`
+        : `<table>
+            <thead><tr>
+              <th>名称</th><th>令牌</th><th>创建时间</th><th>最近使用</th><th style="text-align:right">操作</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+
+      app.innerHTML = `
+        <div class="page-head">
+          <div>
+            <h1>访问令牌</h1>
+            <div class="desc">用于 MCP 客户端等外部接入的 Bearer 认证；令牌明文仅在创建时显示一次，列表仅展示掩码</div>
+          </div>
+          <div class="grow"></div>
+          <div class="head-actions">
+            <button class="btn primary" id="create-token-btn">＋ 创建令牌</button>
+          </div>
+        </div>
+        <div class="card card-table">${tableHtml}</div>
+        ${pager({ total, page, page_size })}`;
+
+      bindPager((p) => { state.page = p; render(); }, (s) => { state.page_size = s; state.page = 1; render(); });
+
+      document.getElementById('create-token-btn')?.addEventListener('click', showCreateToken);
+      app.querySelectorAll('button[data-act="revoke"]').forEach((btn) => {
+        btn.addEventListener('click', () => revokeToken(btn.dataset.id, btn.dataset.name));
+      });
+    }
+
+    function showCreateToken() {
+      const mask = modalFrame('创建访问令牌', `
+        <div class="field">
+          <label for="token-name">令牌名称</label>
+          <input id="token-name" maxlength="100" placeholder="例如：MCP 客户端" />
+          <span class="hint">用于标识令牌用途，去除首尾空白后不超过 100 个字符</span>
+        </div>
+        <div class="hint" style="font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+          令牌用于 MCP 端点 <code class="mono">/mcp</code> 的 <code class="mono">Authorization: Bearer</code> 认证。
+          创建后明文仅显示一次，请立即复制保存。
+        </div>
+      `, `
+        <button class="btn" data-close>取消</button>
+        <button class="btn primary" id="create-token-submit">创建</button>
+      `);
+      const input = mask.querySelector('#token-name');
+      const submit = mask.querySelector('#create-token-submit');
+      const doCreate = async () => {
+        const name = input.value.trim();
+        if (!name) { toast('请输入令牌名称', 'err'); input.focus(); return; }
+        await busy(submit, async () => {
+          try {
+            const created = await api('/api/v1/tokens', { method: 'POST', body: { name } });
+            mask.remove();
+            showTokenCreated(created);
+            render();
+          } catch (err) { toast(err.message, 'err'); }
+        });
+      };
+      submit.addEventListener('click', doCreate);
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') doCreate(); });
+    }
+
+    function showTokenCreated(created) {
+      const mask = modalFrame('令牌已创建', `
+        <div class="field">
+          <label for="new-token">访问令牌（仅显示一次）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="new-token" class="mono" readonly value="${esc(created.token)}" />
+            <button class="btn small" id="copy-new-token">复制</button>
+          </div>
+          <span class="hint">请立即复制并妥善保存；关闭此弹窗后将无法再次查看明文，列表中仅显示掩码。</span>
+        </div>
+        <div class="hint" style="font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+          名称：<b>${esc(created.name)}</b> · 创建时间：${esc(fmtTime(created.created_at))}
+        </div>
+      `, `<button class="btn primary" data-close>我已保存，关闭</button>`, false);
+
+      const tokenInput = mask.querySelector('#new-token');
+      mask.querySelector('#copy-new-token')?.addEventListener('click', () => copyText(created.token));
+      // 明文仅展示一次：阻止点击遮罩或 ESC 误关，需明确点击「我已保存，关闭」
+      mask.addEventListener('click', (e) => {
+        if (e.target === mask) e.stopImmediatePropagation();
+      }, true);
+      mask.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') e.stopPropagation();
+      }, true);
+      setTimeout(() => { tokenInput?.focus(); tokenInput?.select(); }, 60);
+    }
+
+    async function revokeToken(id, name) {
+      if (!(await confirmToast(`确认撤销令牌「${name}」？\n\n撤销后使用该令牌的客户端将立即无法访问，且不可恢复。`, { confirmText: '确认撤销' }))) return;
+      try {
+        await api(`/api/v1/tokens/${id}`, { method: 'DELETE' });
+        toast('令牌已撤销', 'ok');
+        render();
+      } catch (err) { toast(err.message, 'err'); }
+    }
+  </script>
+</AppLayout>

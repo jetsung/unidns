@@ -160,12 +160,14 @@ pub struct AccountQuery {
     pub page_size: Option<i64>,
 }
 
-pub async fn list(
-    State(state): State<SharedState>,
-    Query(q): Query<AccountQuery>,
-) -> ApiResult<Json<Value>> {
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
+/// 账户列表（凭据脱敏，附最近一次同步结果，分页）—— REST 与 MCP 共享。
+pub(crate) async fn query_accounts(
+    state: &SharedState,
+    page: i64,
+    page_size: i64,
+) -> ApiResult<Value> {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 200);
     let offset = (page - 1) * page_size;
 
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts a")
@@ -185,12 +187,32 @@ pub async fn list(
     .bind(offset)
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(json!({
+    Ok(json!({
         "total": total,
         "page": page,
         "page_size": page_size,
         "items": rows.iter().map(account_json).collect::<Vec<_>>(),
-    })))
+    }))
+}
+
+pub async fn list(
+    State(state): State<SharedState>,
+    Query(q): Query<AccountQuery>,
+) -> ApiResult<Json<Value>> {
+    let value = query_accounts(&state, q.page.unwrap_or(1), q.page_size.unwrap_or(10)).await?;
+    Ok(Json(value))
+}
+
+/// 账户详情（凭据脱敏）—— REST 与 MCP 共享。
+pub(crate) async fn query_account(state: &SharedState, id: i64) -> ApiResult<Value> {
+    let account = load_account(state, id).await?;
+    let row = AccountWithSync {
+        last_sync_at: None,
+        last_sync_status: None,
+        last_sync_error: None,
+        account,
+    };
+    Ok(account_json(&row))
 }
 
 /// GET /api/v1/accounts/{id}
@@ -198,14 +220,7 @@ pub async fn get_one(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let account = load_account(&state, id).await?;
-    let row = AccountWithSync {
-        last_sync_at: None,
-        last_sync_status: None,
-        last_sync_error: None,
-        account,
-    };
-    Ok(Json(account_json(&row)))
+    Ok(Json(query_account(&state, id).await?))
 }
 
 /// PATCH /api/v1/accounts/{id} —— 修改名称 / 启停 / 更新凭据。

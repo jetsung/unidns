@@ -16,6 +16,7 @@ fn resolve(path: &str) -> Option<&'static str> {
         "/accounts" => Some("accounts/index.html"),
         "/domains" => Some("domains/index.html"),
         "/domains/detail" => Some("domains/detail/index.html"),
+        "/tokens" => Some("tokens/index.html"),
         _ => None,
     }
 }
@@ -65,6 +66,10 @@ pub async fn domains() -> Response {
 
 pub async fn domain_detail() -> Response {
     html(resolve("/domains/detail").unwrap())
+}
+
+pub async fn tokens() -> Response {
+    html(resolve("/tokens").unwrap())
 }
 
 /// 静态资源兜底：未被页面路由匹配的路径按 dist 内相对路径查找
