@@ -25,7 +25,7 @@
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="zensical-0.1.5">
+      <meta name="generator" content="zensical-0.1.8">
     
     
       
@@ -36,7 +36,7 @@
       
         
       
-      <link rel="stylesheet" href="../assets/stylesheets/modern/main.5cb9f1ba.min.css">
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.537d608f.min.css">
       
         
           
@@ -63,7 +63,7 @@
     
       <link rel="stylesheet" href="../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
     
       
 
@@ -510,6 +510,78 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        访问令牌（/tokens）
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#mcp-mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        MCP 服务（/mcp）
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="MCP 服务（&#x2f;mcp）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        认证
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        协议版本与会话
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_4" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        基础方法
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_5" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        工具清单
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -625,6 +697,78 @@
       </span>
     </span>
   </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        访问令牌（/tokens）
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#mcp-mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        MCP 服务（/mcp）
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="MCP 服务（&#x2f;mcp）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        认证
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        协议版本与会话
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_4" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        基础方法
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#_5" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        工具清单
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -871,6 +1015,219 @@
 <p>同一账户同步进行中时重复触发会被拦截；全量同步期间部分账户失败不影响
 其余，结果按账户聚合在运行记录的统计里。</p>
 </div>
+<h2 id="tokens">访问令牌（/tokens）<a class="headerlink" href="#tokens" title="Permanent link">&para;</a></h2>
+<p>用于外部客户端（如 MCP）的 Bearer 认证。令牌明文仅在创建时返回一次，列表仅展示掩码。</p>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/tokens</code></td>
+<td>令牌列表（仅掩码，按 id 倒序分页）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/tokens</code></td>
+<td>创建令牌，201 返回一次性明文 <code>token</code></td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/tokens/{id}</code></td>
+<td>撤销令牌（物理删除，立即失效）</td>
+</tr>
+</tbody>
+</table>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># 创建访问令牌（仅此响应返回明文）</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>curl<span class="w"> </span>-b<span class="w"> </span>cookie.txt<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:18686/api/v1/tokens<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"name": "MCP 客户端"}'</span>
+</span></code></pre></div>
+<p>令牌格式为 <code>unidns_</code> + 64 位 hex；名称去除首尾空白后非空且不超过 100 字符（否则 400）。</p>
+<h2 id="mcp-mcp">MCP 服务（/mcp）<a class="headerlink" href="#mcp-mcp" title="Permanent link">&para;</a></h2>
+<p>内置 MCP（Model Context Protocol）服务端，挂载于根路径 <code>/mcp</code>（不在 <code>/api/v1</code>
+前缀下），与 Web/API 共用监听地址。传输形态为 Streamable HTTP（POST JSON-RPC /
+GET SSE / DELETE 结束会话），不做 stdio。</p>
+<h3 id="_2">认证<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h3>
+<ul>
+<li>使用访问令牌（见上节 <code>/tokens</code>）：请求头 <code>Authorization: Bearer &lt;token&gt;</code>。</li>
+<li>缺失、格式错误、未知或已撤销令牌返回 HTTP 401，响应头
+  <code>WWW-Authenticate: Bearer realm="unidns"</code>，响应体为统一错误 JSON
+  <code>{"error":{"code":"unauthorized","message":"未认证或访问令牌无效"}}</code>；
+  认证失败不进入 MCP 服务。</li>
+<li>认证成功更新令牌的 <code>last_used_at</code>。</li>
+</ul>
+<h3 id="_3">协议版本与会话<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h3>
+<ul>
+<li>仅支持 2025-era 经典协议（<code>initialize</code> 握手），可协商版本范围：
+  <code>2024-11-05</code>、<code>2025-03-26</code>、<code>2025-06-18</code>、<code>2025-11-25</code>；客户端请求
+  <code>2026-07-28</code> 等更高版本时降级为 <code>2025-11-25</code>。</li>
+<li>不支持 2026-07-28 无会话协议（<code>server/discover</code> 返回 JSON-RPC <code>-32601</code>）。</li>
+<li><code>initialize</code> 成功响应头带 <code>Mcp-Session-Id</code>，后续请求需携带该头与
+  <code>MCP-Protocol-Version</code>；<code>DELETE /mcp</code> 结束会话。会话存内存，服务重启后
+  客户端需重新 <code>initialize</code>（未知会话返回 404）。</li>
+</ul>
+<h3 id="_4">基础方法<a class="headerlink" href="#_4" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>initialize</code></td>
+<td>握手并协商协议版本，返回 <code>serverInfo</code>（<code>unidns</code>）与 tools 能力</td>
+</tr>
+<tr>
+<td><code>notifications/initialized</code></td>
+<td>初始化完成通知（202 Accepted）</td>
+</tr>
+<tr>
+<td><code>ping</code></td>
+<td>连通性探测，返回空结果</td>
+</tr>
+<tr>
+<td><code>tools/list</code></td>
+<td>列出可用工具（schema 与注解）</td>
+</tr>
+<tr>
+<td><code>tools/call</code></td>
+<td>调用工具；成功返回 text JSON 内容块，业务失败返回 <code>isError: true</code></td>
+</tr>
+</tbody>
+</table>
+<p>未知 JSON-RPC 方法返回 <code>-32601</code>；未知工具返回 <code>-32602</code>。</p>
+<h3 id="_5">工具清单<a class="headerlink" href="#_5" title="Permanent link">&para;</a></h3>
+<p>工具调用成功返回 text 内容块（JSON 字符串）；业务失败（参数校验、账户停用、
+平台错误、资源不存在等）返回 <code>isError: true</code>，内容为
+<code>{"error":{"code":"...","message":"..."}}</code>（如 <code>invalid_request</code>、<code>not_found</code>、
+<code>provider_auth</code>、<code>provider_network</code>、<code>provider_api</code>、<code>internal</code>）。</p>
+<p><strong>查询（只读，<code>readOnlyHint=true</code>、<code>openWorldHint=false</code>）</strong></p>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th>参数</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>list_accounts</code></td>
+<td><code>page?</code>、<code>page_size?</code></td>
+<td>账户列表（凭据脱敏）</td>
+</tr>
+<tr>
+<td><code>get_account</code></td>
+<td><code>account_id</code></td>
+<td>账户详情（凭据仅掩码）</td>
+</tr>
+<tr>
+<td><code>list_domains</code></td>
+<td><code>keyword?</code>、<code>provider?</code>、<code>page?</code>、<code>page_size?</code></td>
+<td>域名列表（含所属账户与记录数）</td>
+</tr>
+<tr>
+<td><code>get_domain</code></td>
+<td><code>domain_id</code></td>
+<td>域名详情</td>
+</tr>
+<tr>
+<td><code>list_records</code></td>
+<td><code>domain_id</code>、<code>rtype?</code>、<code>keyword?</code>、<code>status?</code>、<code>page?</code>、<code>page_size?</code></td>
+<td>解析记录列表</td>
+</tr>
+<tr>
+<td><code>list_sync_runs</code></td>
+<td><code>account_id?</code>、<code>limit?</code></td>
+<td>同步历史</td>
+</tr>
+<tr>
+<td><code>get_sync_run</code></td>
+<td><code>run_id</code></td>
+<td>单次同步任务状态与统计</td>
+</tr>
+<tr>
+<td><code>get_sync_settings</code></td>
+<td>无</td>
+<td>定时同步设置</td>
+</tr>
+</tbody>
+</table>
+<p><strong>记录与域名写操作（回写平台）</strong></p>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th>参数</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>create_record</code></td>
+<td><code>domain_id</code>、<code>host</code>、<code>rtype</code>、<code>value</code>、<code>ttl?</code>、<code>line?</code>、<code>proxied?</code>、<code>remark?</code>、<code>weight?</code>、<code>priority?</code></td>
+<td>创建记录（<code>destructiveHint=false</code>）</td>
+</tr>
+<tr>
+<td><code>update_record</code></td>
+<td><code>record_id</code> + 可选修改字段（同 <code>create_record</code>）</td>
+<td>修改记录（至少提供一个字段，<code>destructiveHint=false</code>）</td>
+</tr>
+<tr>
+<td><code>delete_record</code></td>
+<td><code>record_id</code></td>
+<td>删除记录（<code>destructiveHint=true</code>；平台侧已不存在按幂等成功）</td>
+</tr>
+<tr>
+<td><code>set_record_status</code></td>
+<td><code>record_id</code>、<code>enabled</code></td>
+<td>启用/停用记录（幂等）</td>
+</tr>
+<tr>
+<td><code>update_domain_remark</code></td>
+<td><code>domain_id</code>、<code>remark</code></td>
+<td>更新域名备注（空字符串清除，幂等）</td>
+</tr>
+<tr>
+<td><code>batch_records</code></td>
+<td><code>op</code>、<code>domain_ids</code>、<code>host?</code>、<code>rtype?</code>、<code>value?</code>、<code>from_value?</code>、<code>to_value?</code>、<code>ttl?</code>、<code>on_conflict?</code></td>
+<td>跨域名批量操作，<code>op</code> 为 <code>create</code>/<code>delete</code>/<code>set</code>/<code>replace</code>/<code>query</code>（<code>destructiveHint=true</code>）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>同步触发</strong></p>
+<table>
+<thead>
+<tr>
+<th>工具</th>
+<th>参数</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>trigger_sync</code></td>
+<td>无</td>
+<td>异步触发所有已启用账户的全量同步，返回 <code>started</code>（含 <code>account_id</code>、<code>account_name</code>、<code>run_id</code>）</td>
+</tr>
+<tr>
+<td><code>sync_account</code></td>
+<td><code>account_id</code></td>
+<td>异步触发单个已启用账户的同步，返回 <code>run_id</code>；停用账户返回 <code>isError</code></td>
+</tr>
+</tbody>
+</table>
+<p>写操作与同步工具均为 <code>readOnlyHint=false</code>、<code>openWorldHint=true</code>。
+被排除的能力不会出现在 <code>tools/list</code> 中，直接调用返回 <code>-32602</code>：账户创建/修改/
+删除/验证、同步设置修改、访问令牌管理等。</p>
 
 
 
@@ -981,7 +1338,7 @@
       <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["announce.dismiss","content.code.annotate","content.code.copy","content.code.select","content.footnote.tooltips","content.tabs.link","content.tooltips","navigation.footer","navigation.indexes","navigation.instant","navigation.instant.prefetch","navigation.path","navigation.sections","navigation.top","navigation.tracking","search.highlight"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"已复制","clipboard.copy":"复制","clipboard.error":"Could not copy to clipboard","search.result.more.one":"在该页上还有 1 个符合条件的结果","search.result.more.other":"在该页上还有 # 个符合条件的结果","search.result.none":"没有找到符合条件的结果","search.result.one":"找到 1 个符合条件的结果","search.result.other":"# 个符合条件的结果","search.result.placeholder":"键入以开始搜索","search.result.term.missing":"缺少","select.version":"选择当前版本"},"version":null}</script>
     
     
-      <script src="../assets/javascripts/bundle.ef37db6d.min.js"></script>
+      <script src="../assets/javascripts/bundle.3509a7a6.min.js"></script>
       
       
     

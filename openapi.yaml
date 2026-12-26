@@ -18,6 +18,15 @@ info:
     `provider_network` / `provider_api` 502、`internal` 500。平台错误会透传平台
     原始消息，限流时附带建议重试秒数。
 
+    访问令牌（`/tokens`）用于外部客户端（如 MCP）的 Bearer 认证；令牌明文仅在
+    创建时返回一次，列表仅展示掩码。
+
+    MCP 服务（Streamable HTTP）挂载于根路径 `/mcp`（不在 `/api/v1` 前缀下），
+    使用 `Authorization: Bearer <token>` 认证（未认证返回 401 +
+    `WWW-Authenticate: Bearer`），支持 MCP 2025-era 协议版本
+    （2024-11-05 至 2025-11-25），以 `initialize` 握手与会话头
+    `Mcp-Session-Id` 交互。
+
     本文档为静态手写描述，接口以源码为准；OpenAPI 供工具链（Swagger UI、
     Postman、代码生成器等）消费。
   license:
@@ -39,6 +48,8 @@ tags:
     description: 解析记录管理
   - name: sync
     description: 同步任务管理
+  - name: tokens
+    description: 访问令牌管理（MCP 等外部客户端 Bearer 认证）
 
 paths:
   # ============================================================
@@ -678,6 +689,68 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  # ============================================================
+  # 访问令牌 /tokens
+  # ============================================================
+  /tokens:
+    get:
+      tags: [tokens]
+      summary: 访问令牌列表
+      description: 返回访问令牌列表（仅掩码，不含明文与哈希），按 id 倒序分页。
+      operationId: listTokens
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 访问令牌列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [tokens]
+      summary: 创建访问令牌
+      description: |
+        生成访问令牌（`unidns_` 前缀 + 64 位 hex）。明文 `token` 仅在本次响应中
+        返回一次，服务端仅保存 SHA-256 哈希与掩码。
+      operationId: createToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTokenRequest'
+      responses:
+        '201':
+          description: 令牌已创建（仅此响应返回明文）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tokens/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TokenIdPath'
+    delete:
+      tags: [tokens]
+      summary: 撤销访问令牌
+      description: 物理删除令牌记录，立即失效。
+      operationId: deleteToken
+      responses:
+        '204':
+          description: 已撤销
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
 # ============================================================
 # Components
 # ============================================================
@@ -739,6 +812,14 @@ components:
       name: id
       in: path
       description: 同步运行 ID
+      required: true
+      schema:
+        type: integer
+        format: int64
+    TokenIdPath:
+      name: id
+      in: path
+      description: 访问令牌 ID
       required: true
       schema:
         type: integer
@@ -1428,6 +1509,53 @@ components:
           description: 同步间隔（分钟）：0 表示停用自动同步，大于 0 时至少为 30
       required: [interval_minutes]
 
+    # ---------- 访问令牌 ----------
+    Token:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        token_mask:
+          type: string
+          description: 令牌掩码（形如 unidns_****abcd）
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [id, name, token_mask, created_at, last_used_at]
+    TokenCreated:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        token:
+          type: string
+          description: 令牌明文（仅创建响应返回一次）
+        token_mask:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required: [id, name, token, token_mask, created_at]
+    CreateTokenRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: 令牌名称（去除首尾空白后非空，最多 100 字符）
+      required: [name]
+
     # ---------- 列表响应 ----------
     AccountListResponse:
       type: object
@@ -1488,3 +1616,20 @@ components:
           items:
             $ref: '#/components/schemas/SyncRunListItem'
       required: [items]
+    TokenListResponse:
+      type: object
+      properties:
+        total:
+          type: integer
+          format: int64
+        page:
+          type: integer
+          format: int64
+        page_size:
+          type: integer
+          format: int64
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Token'
+      required: [total, page, page_size, items]
